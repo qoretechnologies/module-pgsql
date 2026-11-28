@@ -4865,6 +4865,180 @@ private:
 };
 #endif
 
+// A synchronous COPY operation can block on either direction of the socket. Once CopyDone
+// has been flushed the result can be drained after a cancellation, just as for a query.
+class PgsqlCopyIo {
+public:
+    PgsqlCopyIo(PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
+        : pc(conn)
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        , timeout(timeout_ms), deadline(timeout ? q_clock_getmicros_monotonic() / 1000 + timeout : -1),
+        restore(pc && !PQisnonblocking(pc))
+#else
+        , cancel(pc)
+#endif
+    {
+        if (!pc) {
+            if (!*xsink) {
+                xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL COPY session was closed");
+            }
+            return;
+        }
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        if (restore && PQsetnonblocking(pc, 1)) {
+            fail("setting nonblocking COPY mode", xsink);
+        }
+#endif
+    }
+
+    ~PgsqlCopyIo() {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        if (pc && restore) {
+            PQsetnonblocking(pc, 0);
+        }
+#endif
+    }
+
+    bool write(const char* data, int size, ExceptionSink* xsink) {
+        return put(data, size, false, xsink);
+    }
+
+    bool flush(ExceptionSink* xsink) {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        while (pc) {
+            int rc = PQflush(pc);
+            if (!rc) {
+                return true;
+            }
+            if (rc < 0) {
+                return fail("flushing COPY", xsink);
+            }
+            if (!wait(POLLIN | POLLOUT, false, xsink)) {
+                return false;
+            }
+        }
+        return false;
+#else
+        return pc != nullptr;
+#endif
+    }
+
+    PGresult* finish(const char* reason, ExceptionSink* xsink) {
+        if (!put(reason, 0, true, xsink) || !flush(xsink)) {
+            return nullptr;
+        }
+        std::unique_ptr<PGresult, decltype(&PQclear)> first(nullptr, PQclear);
+        for (;;) {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+            while (PQisBusy(pc)) {
+                if (!wait(POLLIN, true, xsink)) {
+                    return nullptr;
+                }
+            }
+#endif
+            PGresult* result = PQgetResult(pc);
+            if (!result) {
+                return first.release();
+            }
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+            if (pgsql_copy_result(PQresultStatus(result))) {
+                PQclear(result);
+                fail("unexpected COPY command in the result stream", xsink);
+                return nullptr;
+            }
+#endif
+            if (!first) {
+                first.reset(result);
+            } else {
+                PQclear(result);
+            }
+        }
+    }
+
+    // The error that rejected a row or the observer's admission decision is already on
+    // the caller's sink. End the protocol with an independent bounded cleanup wait.
+    bool abort(ExceptionSink* xsink) {
+        if (!pc) {
+            return false;
+        }
+        ExceptionSink cleanup;
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        QoreCancelDeferralHelper defer;
+        deadline = q_clock_getmicros_monotonic() / 1000 + 1000;
+#endif
+        PGresult* result = finish("cancelled by the COPY caller", &cleanup);
+        bool drained = result != nullptr && !cleanup;
+        PQclear(result);
+        if (!drained && !*xsink) {
+            if (cleanup) {
+                xsink->assimilate(cleanup);
+            } else {
+                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "PostgreSQL did not finish the aborted COPY");
+            }
+        }
+        cleanup.clear();
+        return drained;
+    }
+
+private:
+    PGconn*& pc;
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+    int timeout;
+    int64 deadline;
+    bool restore;
+
+    bool wait(short events, bool end_flushed, ExceptionSink* xsink) {
+        int rc = pgsql_wait_socket(PQsocket(pc), events, deadline, xsink);
+        if (rc > 0) {
+            if ((rc & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) && !PQconsumeInput(pc)) {
+                return fail("reading COPY response", xsink);
+            }
+            return true;
+        }
+        if (!*xsink) {
+            if (!rc) {
+                xsink->raiseException("DBI:PGSQL:QUERY-TIMEOUT", "PostgreSQL COPY exceeded %d milliseconds", timeout);
+            } else {
+                xsink->raiseErrnoException("DBI:PGSQL:COPY-ERROR", errno, "waiting for PostgreSQL COPY");
+            }
+        }
+        if (!pgsql_interrupt_query(pc, end_flushed)) {
+            PQfinish(pc);
+            pc = nullptr;
+        }
+        return false;
+    }
+#else
+    QorePGCancelHelper cancel;
+#endif
+
+    bool fail(const char* operation, ExceptionSink* xsink) {
+        if (!*xsink) {
+            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s failed: %s", operation, PQerrorMessage(pc));
+        }
+        PQfinish(pc);
+        pc = nullptr;
+        return false;
+    }
+
+    bool put(const char* data, int size, bool end, ExceptionSink* xsink) {
+        while (pc) {
+            int rc = end ? PQputCopyEnd(pc, data) : PQputCopyData(pc, data, size);
+            if (rc == 1) {
+                return true;
+            }
+            if (rc < 0) {
+                return fail(end ? "ending COPY" : "writing COPY data", xsink);
+            }
+            // libpq accepted none of this message. Flush earlier output before retrying it.
+            if (!flush(xsink)) {
+                return false;
+            }
+        }
+        return false;
+    }
+};
+
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
 //! persistent state for the driver-neutral native bulk-load protocol
 class QorePGBulkCopyState {
@@ -4912,15 +5086,6 @@ static int64 qpgBulkCopyRowCount(const QoreHashNode* rows, size_t expected_colum
         ++column;
     }
     return count < 0 ? 1 : count;
-}
-
-//! aborts a COPY operation whose stream-begin boundary was rejected and drains the server result
-static void qpgAbortRejectedCopy(PGconn* pc) {
-    QorePGCancelHelper cancel_helper(pc);
-    PQputCopyEnd(pc, "rejected by the datasource mutation observer");
-    while (PGresult* result = PQgetResult(pc)) {
-        PQclear(result);
-    }
 }
 
 int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode* columns,
@@ -4994,7 +5159,8 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
     std::unique_ptr<QorePGBulkCopyState> state(new QorePGBulkCopyState(ds, column, stream_bounds));
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
     if (state->stream.begin(xsink)) {
-        qpgAbortRejectedCopy(pc);
+        PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+        io.abort(xsink);
         return -1;
     }
 #endif
@@ -5074,14 +5240,8 @@ int QorePGConnection::bulkLoadRows(const QoreHashNode* rows, ExceptionSink* xsin
         return -1;
     }
 
-    int put_rc;
-    {
-        QorePGCancelHelper cancel_helper(pc);
-        put_rc = PQputCopyData(pc, block.c_str(), static_cast<int>(block.size()));
-    }
-    if (put_rc != 1) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s PQputCopyData() failed for native COPY: %s",
-            server_desc.c_str(), PQerrorMessage(pc));
+    PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+    if (!io.write(block.c_str(), static_cast<int>(block.size()), xsink) || !io.flush(xsink)) {
         return -1;
     }
 
@@ -5106,46 +5266,22 @@ int QorePGConnection::bulkLoadEnd(bool success, ExceptionSink* xsink) {
     bulk_copy = nullptr;
 
     bool cleanup_ok = true;
-    int end_rc;
-    {
-        QorePGCancelHelper cancel_helper(pc);
-        end_rc = PQputCopyEnd(pc, success ? nullptr : "cancelled by the native bulk-load caller");
-    }
-    if (end_rc != 1) {
-        cleanup_ok = false;
-        if (!*xsink) {
-            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s PQputCopyEnd() failed for native COPY: %s",
-                server_desc.c_str(), PQerrorMessage(pc));
-        }
-    }
-
-    PGresult* result = nullptr;
-    if (end_rc == 1) {
-        QorePGCancelHelper cancel_helper(pc);
-        result = PQgetResult(pc);
-    }
-    if (success) {
-        if (!result) {
-            cleanup_ok = false;
-            if (!*xsink) {
-                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s PQgetResult() returned NULL after native COPY",
-                    server_desc.c_str());
+    if (pc) {
+        PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+        if (success) {
+            std::unique_ptr<PGresult, decltype(&PQclear)> result(io.finish(nullptr, xsink), PQclear);
+            if (!result || PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
+                cleanup_ok = false;
+                if (!*xsink) {
+                    doError(result.get(), xsink);
+                }
             }
-        } else if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-            cleanup_ok = false;
-            doError(result, xsink);
+        } else {
+            cleanup_ok = io.abort(xsink);
         }
-    }
-    if (result) {
-        PQclear(result);
-    }
-
-    // Drain any additional results before returning the connection to ordinary DBI use.
-    if (end_rc == 1) {
-        QorePGCancelHelper cancel_helper(pc);
-        while (PGresult* extra = PQgetResult(pc)) {
-            PQclear(extra);
-        }
+    } else if (success) {
+        xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL COPY session was closed");
+        cleanup_ok = false;
     }
 
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
@@ -5227,6 +5363,10 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     }
     PQclear(res);
     res = nullptr;
+    PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+    if (*xsink) {
+        return QoreValue();
+    }
 
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
     // the server is now in COPY IN mode; report the bounded stream to the datasource mutation
@@ -5234,10 +5374,7 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     QorePGCopyStreamHelper csh(ds);
     if (csh.begin(xsink)) {
         // the consumer rejected the stream: end the COPY without sending any data
-        PQputCopyEnd(pc, "rejected by the datasource mutation observer");
-        while (PGresult* rej_res = PQgetResult(pc)) {
-            PQclear(rej_res);
-        }
+        io.abort(xsink);
         return QoreValue();
     }
 #endif
@@ -5268,7 +5405,6 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     bool error = false;
     QoreString row_buf;
     {
-        QorePGCancelHelper cancel_helper(pc);
         for (int i = 0; i < num_rows; ++i) {
             // check for interrupt periodically
             if ((i % 100) == 0 && qore_check_cancel(xsink)) {
@@ -5314,11 +5450,8 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
                 break;
             }
 
-            int put_rc = PQputCopyData(pc, row_buf.c_str(), static_cast<int>(row_buf.size()));
-            if (put_rc < 0) {
+            if (!io.write(row_buf.c_str(), static_cast<int>(row_buf.size()), xsink)) {
                 error = true;
-                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: PQputCopyData() failed: %s",
-                    server_desc.c_str(), PQerrorMessage(pc));
                 break;
             }
 
@@ -5339,41 +5472,15 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     }
 #endif
 
-    // end COPY
-    int end_rc;
     if (error) {
-        end_rc = PQputCopyEnd(pc, "cancelled");
-    } else {
-        end_rc = PQputCopyEnd(pc, nullptr);
-    }
-
-    if (end_rc < 0) {
-#ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
-        csh.setError();
-#endif
-        if (!*xsink) {
-            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: PQputCopyEnd() failed: %s",
-                server_desc.c_str(), PQerrorMessage(pc));
-        }
-    }
-
-    // consume result
-    PGresult* end_res = PQgetResult(pc);
-    // Consume ReadyForQuery before the next synchronous command can use this connection.
-    while (PGresult* extra = PQgetResult(pc)) {
-        PQclear(extra);
-    }
-    if (error) {
-        // just consume and clear
-        if (end_res) {
-            PQclear(end_res);
-        }
+        io.abort(xsink);
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
         csh.finish(false, xsink);
 #endif
         return QoreValue();
     }
 
+    PGresult* end_res = io.finish(nullptr, xsink);
     if (!end_res) {
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
         csh.setError();
