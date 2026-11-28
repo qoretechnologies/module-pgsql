@@ -15,6 +15,13 @@
     The COPY protocol is the fastest way to load data into PostgreSQL but does not support upserts
     or \c RETURNING clauses. Use \ref pgsqlbulkdmlguide "array binds" when those features are needed.
 
+    With %Qore 3.0 or later, synchronous COPY and native bulk-load calls honor thread cancellation, program
+    interruption and the datasource's \c "query-timeout" option while waiting to send data or receive the final
+    result. When a write is interrupted the driver closes a session with pending COPY data. Close and reopen the
+    datasource to start another session. After the final COPY message is sent, the driver can reuse the session
+    if PostgreSQL finishes cancelling and the driver reads all the results. Roll back an interrupted transaction.
+    See @ref pgsqloptionsguide for deadline units and exceptions.
+
     @par Example: Using COPY via PgsqlSqlUtil
     @code{.py}
 %requires PgsqlSqlUtil

@@ -1,0 +1,115 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%modern
+%no-child-restrictions
+%requires QUnit
+%requires pgsql
+%exec-class PgsqlCopyCancelTest
+
+class PgsqlCopyCancelTest inherits QUnit::Test {
+    private {
+        *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+    }
+
+    constructor() : Test("PostgreSQL COPY cancellation", "1.0", \ARGV) {
+        if (!connstr) {
+            addTestCase("live database", sub () { testSkip("set QORE_DB_CONNSTR_PGSQL"); });
+        } else {
+            addTestCase("cancel native COPY write", sub () { blockedCopy(True, False, False); });
+            addTestCase("timeout native COPY write", sub () { blockedCopy(True, True, False); });
+            addTestCase("cancel native COPY result", sub () { blockedCopy(False, False, False); });
+            addTestCase("timeout native COPY result", sub () { blockedCopy(False, True, False); });
+            addTestCase("cancel single-call COPY write", sub () { blockedCopy(True, False, True); });
+            addTestCase("timeout single-call COPY result", sub () { blockedCopy(False, True, True); });
+        }
+        set_return_value(main());
+    }
+
+    blockedCopy(bool writing, bool timeout, bool single_call) {
+        Datasource control(connstr);
+        control.setAutoCommit(True);
+        int key = control.selectRow("select pg_backend_pid() as pid").pid;
+        control.exec("select 1 from pg_advisory_lock(7923, %v)", key);
+        Datasource ds(connstr);
+        ds.setAutoCommit(True);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.exec("create temporary table copy_cancel (val text)");
+        ds.exec(sprintf("create function pg_temp.wait_copy() returns trigger language plpgsql as $$ "
+            "begin perform pg_advisory_xact_lock(7923, %d); return new; end $$", key));
+        ds.exec("create trigger wait_copy before insert on copy_cancel "
+            "for each row execute function pg_temp.wait_copy()");
+        ds.exec("set statement_timeout = 10000");
+        # The first row reaches the server. The following block exceeds the socket buffers while
+        # the trigger waits. A single small row fits in the socket and blocks only at CopyDone.
+        string row = "x";
+        while (row.size() < 16384) {
+            row += row;
+        }
+        list<string> payload = (row,);
+        if (writing) {
+            for (int i = 0; i < 1024; ++i) {
+                payload += row;
+            }
+        }
+        Queue done();
+        Queue entered();
+        int tid = background sub () {
+            string phase = "start";
+            try {
+                if (single_call) {
+                    if (timeout) {
+                        ds.setOption("query-timeout", 800);
+                    }
+                    phase = "exec";
+                    entered.push(True);
+                    ds.exec("COPY copy_cancel (val) FROM STDIN", {"val": payload});
+                } else {
+                    ds.bulkLoadBegin("copy_cancel", ("val",), NOTHING);
+                    ds.bulkLoadRows({"val": row});
+                    if (timeout) {
+                        ds.setOption("query-timeout", 800);
+                    }
+                    phase = writing ? "write" : "result";
+                    entered.push(True);
+                    if (writing) {
+                        ds.bulkLoadRows({"val": payload});
+                        phase = "result";
+                    }
+                    ds.bulkLoadEnd(True);
+                }
+                done.push(("completed", phase));
+            } catch (hash<ExceptionInfo> ex) {
+                done.push((ex.err, phase));
+            }
+        }();
+        entered.get(10s);
+        if (!timeout) {
+            int until = clock_get_monotonic_us() + 5000000;
+            while (control.selectRow("select wait_event from pg_stat_activity where pid = %v", pid).wait_event
+                    != "advisory") {
+                if (clock_get_monotonic_us() >= until) {
+                    fail("COPY did not enter the server trigger");
+                    return;
+                }
+                usleep(10000);
+            }
+            cancel_thread(tid, "interrupt COPY wait");
+        }
+        list<auto> result = done.get(6s);
+        assertEq(timeout ? "DBI:PGSQL:QUERY-TIMEOUT" : "THREAD-CANCELLED", result[0]);
+        assertEq(single_call ? "exec" : (writing ? "write" : "result"), result[1]);
+        control.exec("select 1 from pg_advisory_unlock(7923, %v)", key);
+        if (writing) {
+            # A partially sent COPY message cannot be drained safely.
+            if (timeout) {
+                assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.selectRow(), "select 1");
+            }
+            ds.close();
+            ds.open();
+            assertTrue(pid != ds.selectRow("select pg_backend_pid() as pid").pid);
+        } else {
+            assertEq(pid, ds.selectRow("select pg_backend_pid() as pid").pid);
+            assertEq(0, ds.selectRow("select count(*) as n from copy_cancel").n);
+        }
+    }
+}

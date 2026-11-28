@@ -5,6 +5,8 @@
     @tableofcontents
 
     @section pgsql35 pgsql Driver Version 3.5
+    - COPY payload writes and final-result waits honor cancellation and the datasource query deadline
+      (see @ref pgsqlcopyguide)
     - synchronous queries can be interrupted by thread cancellation, program interruption or the
       \c "query-timeout" datasource option (see @ref pgsqloptionsguide)
     - @ref Qore::PGSQL::PgsqlNotificationListener "PgsqlNotificationListener" receives @ref pgsqlnotifications "PostgreSQL notifications" on a dedicated session
