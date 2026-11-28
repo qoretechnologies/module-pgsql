@@ -3575,7 +3575,7 @@ bool QorePgsqlStatement::checkIntegerDateTimes(ExceptionSink *xsink) {
 
     ExecStatusType rc = PQresultStatus(tres);
     if (rc != PGRES_COMMAND_OK && rc != PGRES_TUPLES_OK) {
-        const char* err = PQerrorMessage(conn->get());
+        const char* err = conn->getErrorMessage(tres);
         const char* e;
         if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8))
             e = err + 8;
@@ -4435,13 +4435,16 @@ int QorePGConnection::restoreSession(ExceptionSink* xsink) {
     if (!session_tz_set) {
         return 0;
     }
-    if (applySessionTimeZone(session_tz, xsink)) {
-        if (!session_tz_implicit || !qpg_is_timezone_error(xsink)) {
+    // A lost-transaction exception can already be pending. Only errors from restoring the zone belong here.
+    ExceptionSink zone_error;
+    if (applySessionTimeZone(session_tz, &zone_error)) {
+        if (!session_tz_implicit || !qpg_is_timezone_error(&zone_error)) {
+            xsink->assimilate(zone_error);
             return -1;
         }
         // the server accepted the Program's zone when the connection was opened; a server that does not know it
         // any more keeps its own zone
-        xsink->clear();
+        zone_error.clear();
     }
     return 0;
 }
@@ -4459,7 +4462,7 @@ int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, Excep
         return -1;
     }
     if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
-        const char* err = PQerrorMessage(pc);
+        const char* err = getErrorMessage(res.get());
         if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8)) {
             err += 8;
         }

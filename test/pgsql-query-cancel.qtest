@@ -12,6 +12,12 @@ class PgsqlQueryCancelTest inherits QUnit::Test {
         *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
         const Worker = "
 %modern
+sub queryMissingColumn(string connstr) {
+    Datasource ds(connstr);
+    ds.setAutoCommit(True);
+    ds.selectRow('SELECT pgsql_diagnostic_missing_column');
+}
+
 sub runQuery(string connstr, string sql, Queue started, Queue done) {
     Datasource ds(connstr);
     ds.setAutoCommit(True);
@@ -33,6 +39,8 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
             addTestCase("trusted lock wait", sub () { cancelQuery(False, True); });
             addTestCase("sandbox sleep", sub () { cancelQuery(True, False); });
             addTestCase("sandbox lock wait", sub () { cancelQuery(True, True); });
+            addTestCase("trusted server error description", sub () { serverError(False); });
+            addTestCase("sandbox server error description", sub () { serverError(True); });
             addTestCase("query timeout", \queryTimeout());
             addTestCase("rollback after timeout", \transactionTimeout());
         } else {
@@ -41,13 +49,7 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
         set_return_value(main());
     }
 
-    cancelQuery(bool sandbox, bool lock_wait) {
-        Datasource control(connstr);
-        control.setAutoCommit(True);
-        int key = control.selectRow("SELECT pg_backend_pid() AS pid").pid;
-        if (lock_wait) {
-            control.exec("SELECT 1 FROM pg_advisory_lock(7923, %v)", key);
-        }
+    Program workerProgram(bool sandbox) {
         Program p(PO_NO_CHILD_PO_RESTRICTIONS);
         SandboxManager sm();
         if (sandbox) {
@@ -57,6 +59,31 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
         }
         p.loadModule("pgsql");
         p.parse(Worker, "query-cancel-worker");
+        return p;
+    }
+
+    serverError(bool sandbox) {
+        Program p = workerProgram(sandbox);
+        try {
+            p.callFunction("queryMissingColumn", connstr);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI:PGSQL:ERROR", ex.err);
+            assertEq("42703", ex.arg.alterr);
+            assertTrue(ex.arg.alterr_diag =~ /pgsql_diagnostic_missing_column/);
+            assertTrue(ex.desc =~ /pgsql_diagnostic_missing_column/, "description contains the server's error");
+            return;
+        }
+        fail("PostgreSQL accepted a query with an undefined column");
+    }
+
+    cancelQuery(bool sandbox, bool lock_wait) {
+        Datasource control(connstr);
+        control.setAutoCommit(True);
+        int key = control.selectRow("SELECT pg_backend_pid() AS pid").pid;
+        if (lock_wait) {
+            control.exec("SELECT 1 FROM pg_advisory_lock(7923, %v)", key);
+        }
+        Program p = workerProgram(sandbox);
         Queue started();
         Queue done();
         string sql = lock_wait ? sprintf("SELECT 1 FROM pg_advisory_lock(7923, %d)", key)

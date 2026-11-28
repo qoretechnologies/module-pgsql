@@ -876,8 +876,13 @@ public:
         return rc;
     }
 
+    // Draining an asynchronous query can clear the connection message while the result retains its diagnostics.
+    DLLLOCAL const char* getErrorMessage(const PGresult* res) const {
+        return res ? PQresultErrorMessage(res) : PQerrorMessage(pc);
+    }
+
     DLLLOCAL int doError(PGresult *res, ExceptionSink *xsink) {
-        const char* err = PQerrorMessage(pc);
+        const char* err = getErrorMessage(res);
         const char* e = (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8)) ? err + 8 : err;
         QoreStringNode* desc = new QoreStringNode(e);
         desc->chomp();

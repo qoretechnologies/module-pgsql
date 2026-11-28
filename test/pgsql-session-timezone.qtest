@@ -27,6 +27,7 @@ class SessionTimeZoneTest inherits Test {
         addTestCase("a region name sets the session zone", \regionZone());
         addTestCase("a UTC offset sets the session zone with its sign", \offsetZone());
         addTestCase("the session zone is restored after a lost connection", \reconnect());
+        addTestCase("restoring the zone preserves a lost transaction's diagnostics", \transactionLost());
         addTestCase("the client encoding is restored after a lost connection", \encodingReconnect());
         addTestCase("every pooled connection uses the declared zone", \pool());
         addTestCase("changing the option on an open connection changes the session zone", \changeOpen());
@@ -146,6 +147,23 @@ class SessionTimeZoneTest inherits Test {
         assertNeq(pid, row.pid, "the connection was reestablished");
         assertEq(zone, row.zone);
         ds.commit();
+        checkSession(ds, zone);
+    }
+
+    private transactionLost() {
+        string zone = differentZone(Regions);
+        Datasource ds = withZone(zone); on_exit ds.close();
+        ds.beginTransaction();
+        terminate(ds.selectRow("select pg_catalog.pg_backend_pid() as pid").pid);
+        try {
+            ds.selectRow("select 1 as n");
+            fail("the statement succeeded after losing its transaction");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI:PGSQL:CONNECTION-ERROR", ex.err);
+            assertEq("DBI:PGSQL:ERROR", ex.next.err, "the underlying driver error stays in the chain");
+            assertGt(0, ex.next.desc.size(), "the underlying error carries its description");
+        }
+        ds.rollback();
         checkSession(ds, zone);
     }
 
