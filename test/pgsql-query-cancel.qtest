@@ -1,0 +1,104 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%modern
+%no-child-restrictions
+%requires QUnit
+%requires pgsql
+%exec-class PgsqlQueryCancelTest
+
+class PgsqlQueryCancelTest inherits QUnit::Test {
+    private {
+        *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+        const Worker = "
+%modern
+sub runQuery(string connstr, string sql, Queue started, Queue done) {
+    Datasource ds(connstr);
+    ds.setAutoCommit(True);
+    ds.exec('SET statement_timeout = 5000');
+    started.push((ds, ds.selectRow('SELECT pg_backend_pid() AS pid').pid));
+    try {
+        ds.exec(sql);
+        done.push('completed');
+    } catch (hash<ExceptionInfo> ex) {
+        done.push(ex.err);
+    }
+}
+";
+    }
+
+    constructor() : QUnit::Test("PostgreSQL synchronous query cancellation", "1.0", \ARGV) {
+        if (connstr) {
+            addTestCase("trusted sleep", sub () { cancelQuery(False, False); });
+            addTestCase("trusted lock wait", sub () { cancelQuery(False, True); });
+            addTestCase("sandbox sleep", sub () { cancelQuery(True, False); });
+            addTestCase("sandbox lock wait", sub () { cancelQuery(True, True); });
+            addTestCase("query timeout", \queryTimeout());
+            addTestCase("rollback after timeout", \transactionTimeout());
+        } else {
+            addTestCase("live database required", sub () { testSkip("set QORE_DB_CONNSTR_PGSQL"); });
+        }
+        set_return_value(main());
+    }
+
+    cancelQuery(bool sandbox, bool lock_wait) {
+        Datasource control(connstr);
+        control.setAutoCommit(True);
+        int key = control.selectRow("SELECT pg_backend_pid() AS pid").pid;
+        if (lock_wait) {
+            control.exec("SELECT 1 FROM pg_advisory_lock(7923, %v)", key);
+        }
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        SandboxManager sm();
+        if (sandbox) {
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            p.setSandboxManager(sm);
+        }
+        p.loadModule("pgsql");
+        p.parse(Worker, "query-cancel-worker");
+        Queue started();
+        Queue done();
+        string sql = lock_wait ? sprintf("SELECT 1 FROM pg_advisory_lock(7923, %d)", key)
+            : "SELECT 1 FROM pg_sleep(4)";
+        int tid = background p.callFunction("runQuery", connstr, sql, started, done);
+        list<auto> info = started.get(10s);
+        Datasource ds = info[0];
+        int pid = info[1];
+        string event = lock_wait ? "advisory" : "PgSleep";
+        int until = clock_get_monotonic_us() + 3000000;
+        while (control.selectRow("SELECT wait_event FROM pg_stat_activity WHERE pid = %v", pid).wait_event != event) {
+            if (clock_get_monotonic_us() > until) {
+                fail("PostgreSQL never entered the expected wait " + event);
+                return;
+            }
+            usleep(10000);
+        }
+        cancel_thread(tid, "cancel the running database operation");
+        assertEq("THREAD-CANCELLED", done.get(2s), "the query ends while the server is still waiting");
+        assertEq(pid, ds.selectRow("SELECT pg_backend_pid() AS pid").pid, "same session can execute another query");
+    }
+
+    transactionTimeout() {
+        Datasource ds(connstr);
+        ds.setOption("query-timeout", 150);
+        ds.beginTransaction();
+        assertThrows("DBI:PGSQL:QUERY-TIMEOUT", \ds.exec(), "SELECT 1 FROM pg_sleep(3)");
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), "SELECT 1");
+        ds.rollback();
+        assertEq(1, ds.selectRow("SELECT 1 AS n").n);
+        ds.rollback();
+    }
+
+    queryTimeout() {
+        Datasource ds(connstr);
+        ds.setAutoCommit(True);
+        int pid = ds.selectRow("SELECT pg_backend_pid() AS pid").pid;
+        assertEq(0, ds.getOption("query-timeout"), "deadline is disabled by default");
+        assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), ("query-timeout", -1));
+        ds.setOption("query-timeout", 100);
+        assertThrows("DBI:PGSQL:QUERY-TIMEOUT", \ds.exec(), "SELECT 1 FROM pg_sleep(3)");
+        ds.setOption("query-timeout", 0);
+        assertEq(pid, ds.selectRow("SELECT pg_backend_pid() AS pid").pid);
+    }
+}

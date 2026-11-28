@@ -3561,7 +3561,10 @@ bool QorePgsqlStatement::checkIntegerDateTimes(ExceptionSink *xsink) {
         return false;
     }
 
-    PGresult* tres = PQexecParams(conn->get(), "select '00:00'::time as \"a\"", 0, NULL, NULL, NULL, NULL, 1);
+    PGresult* tres = conn->execQuery("select '00:00'::time as \"a\"", 0, nullptr, nullptr, nullptr, nullptr, 1, xsink);
+    if (*xsink) {
+        return false;
+    }
     if (!tres) {
         xsink->raiseException("DBI:PGSQL:ERROR", "Error determining binary date/time format: PQexecParams() returned "
             "NULL");
@@ -3604,7 +3607,10 @@ bool QorePgsqlStatement::checkIntegerDateTimes(ExceptionSink *xsink) {
 
 int QorePGConnection::readMoneyFracDigits(ExceptionSink* xsink) {
     // the int8 to money cast multiplies by 10 to the power of the number of fractional digits of the currency
-    PGresult* tres = PQexecParams(pc, "select 1::int8::money", 0, nullptr, nullptr, nullptr, nullptr, 1);
+    PGresult* tres = execQuery("select 1::int8::money", 0, nullptr, nullptr, nullptr, nullptr, 1, xsink);
+    if (*xsink) {
+        return -1;
+    }
     if (!tres) {
         xsink->raiseException("DBI:PGSQL:ERROR", "%s: error determining the fractional digits of money values: "
             "PQexecParams() returned NULL", getServerDesc());
@@ -3710,6 +3716,163 @@ int QorePgsqlStatement::addMoney(QoreValue v, parambuf* pb, ExceptionSink* xsink
     return 0;
 }
 
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+static bool pgsql_copy_result(ExecStatusType status) {
+    return status == PGRES_COPY_IN || status == PGRES_COPY_OUT
+#ifdef HAVE_PQLIBVERSION
+        || status == PGRES_COPY_BOTH  // bidirectional COPY and PQlibVersion arrived in libpq 9.1
+#endif
+        ;
+}
+
+// One monotonic deadline covers sending the command and reading all its results.
+static int pgsql_wait_socket(int fd, short events, int64 deadline, ExceptionSink* xsink) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    int64 remaining = deadline < 0 ? -1 : deadline - q_clock_getmicros_monotonic() / 1000;
+    if (deadline >= 0 && remaining <= 0) {
+        return 0;
+    }
+    struct pollfd pfd{fd, events, 0};
+    int rc = qore_cancellable_poll(&pfd, 1, static_cast<int>(remaining), xsink, "executing a PostgreSQL query");
+    return rc > 0 ? pfd.revents : rc;
+}
+
+static bool pgsql_cancel_query(PGconn* pc, int64 deadline, ExceptionSink* xsink) {
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+    std::unique_ptr<PGcancelConn, decltype(&PQcancelFinish)> cancel(PQcancelCreate(pc), PQcancelFinish);
+    if (!cancel || !PQcancelStart(cancel.get())) {
+        return false;
+    }
+    PostgresPollingStatusType state = PGRES_POLLING_WRITING;
+    while (state == PGRES_POLLING_WRITING || state == PGRES_POLLING_READING) {
+        if (pgsql_wait_socket(PQcancelSocket(cancel.get()), state == PGRES_POLLING_WRITING ? POLLOUT : POLLIN,
+                deadline, xsink) <= 0) {
+            return false;
+        }
+        state = PQcancelPoll(cancel.get());
+    }
+    return state == PGRES_POLLING_OK;
+#else
+    std::unique_ptr<PGcancel, decltype(&PQfreeCancel)> cancel(PQgetCancel(pc), PQfreeCancel);
+    char error[256];
+    return cancel && PQcancel(cancel.get(), error, sizeof(error));
+#endif
+}
+
+// Never leave an unread result (or a delayed cancel) for the next borrower. The original Qore
+// exception remains on its sink. If the server does not finish, retire the socket so a later
+// command cannot consume its result or unknowingly run in another transaction.
+static bool pgsql_interrupt_query(PGconn* pc, bool flushed) {
+    QoreCancelDeferralHelper defer;
+    ExceptionSink cleanup;
+    int64 deadline = q_clock_getmicros_monotonic() / 1000 + 1000;
+    if (pgsql_cancel_query(pc, deadline, &cleanup) && flushed) {
+        while (q_clock_getmicros_monotonic() / 1000 < deadline) {
+            if (PQisBusy(pc)) {
+                if (pgsql_wait_socket(PQsocket(pc), POLLIN, deadline, &cleanup) <= 0 || !PQconsumeInput(pc)) {
+                    break;
+                }
+                continue;
+            }
+            std::unique_ptr<PGresult, decltype(&PQclear)> result(PQgetResult(pc), PQclear);
+            if (!result) {
+                return PQstatus(pc) == CONNECTION_OK;
+            }
+            auto status = PQresultStatus(result.get());
+            if (pgsql_copy_result(status)) {
+                break;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+    if (!pc) {
+        xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
+            "close and reopen the datasource before issuing another command");
+        return nullptr;
+    }
+    if (qore_check_cancel(xsink, "executing a PostgreSQL query")) {
+        return nullptr;
+    }
+#ifndef _QORE_HAS_CANCELLABLE_POLL
+    QorePGCancelHelper cancel(pc);
+    return nparams < 0 ? PQexec(pc, sql)
+        : PQexecParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+#else
+    int64 deadline = opt_query_timeout > 0 ? q_clock_getmicros_monotonic() / 1000 + opt_query_timeout : -1;
+    bool blocking = !PQisnonblocking(pc);
+    if (blocking && PQsetnonblocking(pc, 1)) {
+        return nullptr;
+    }
+    struct RestoreBlocking {
+        PGconn*& pc;
+        bool restore;
+        ~RestoreBlocking() {
+            if (restore && pc) {
+                PQsetnonblocking(pc, 0);
+            }
+        }
+    } restore{pc, blocking};
+    int sent = nparams < 0 ? PQsendQuery(pc, sql)
+        : PQsendQueryParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    if (!sent) {
+        return nullptr;
+    }
+
+    std::unique_ptr<PGresult, decltype(&PQclear)> last(nullptr, PQclear);
+    bool flushed = false;
+    for (;;) {
+        if (!flushed) {
+            int rc = PQflush(pc);
+            if (rc < 0) {
+                return nullptr;
+            }
+            flushed = !rc;
+        }
+        if (flushed && !PQisBusy(pc)) {
+            PGresult* result = PQgetResult(pc);
+            if (!result) {
+                return last.release();
+            }
+            last.reset(result);
+            auto status = PQresultStatus(result);
+            if (pgsql_copy_result(status)) {
+                return last.release();
+            }
+            continue;
+        }
+
+        int events = pgsql_wait_socket(PQsocket(pc), flushed ? POLLIN : POLLIN | POLLOUT, deadline, xsink);
+        if (events <= 0) {
+            if (!*xsink) {
+                if (!events) {
+                    xsink->raiseException("DBI:PGSQL:QUERY-TIMEOUT", "PostgreSQL query exceeded %d milliseconds",
+                        opt_query_timeout);
+                } else {
+                    xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "waiting for PostgreSQL");
+                }
+            }
+            if (!pgsql_interrupt_query(pc, flushed)) {
+                PQfinish(pc);
+                pc = nullptr;
+            }
+            return nullptr;
+        }
+        if ((events & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) && !PQconsumeInput(pc)) {
+            // libpq can still have an error result for the command after detecting connection loss.
+            return PQgetResult(pc);
+        }
+    }
+#endif
+}
+
 int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
     assert(!res);
     //printd(5, "QorePgsqlStatement::execIntern() this: %p sql: %s nParams: %d\n", this, sql, nParams);
@@ -3719,10 +3882,9 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
         return -1;
     }
 
-    // Use cancel helper to enable query cancellation during blocking call
-    {
-        QorePGCancelHelper cancel_helper(conn->get());
-        res = PQexecParams(conn->get(), sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1);
+    res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
+    if (*xsink) {
+        return -1;
     }
     ExecStatusType rc = PQresultStatus(res);
     //printd(5, "QorePgsqlStatement::execIntern() rc: %d\n", rc);
@@ -3776,10 +3938,9 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
                     return -1;
                 }
                 PQclear(res);
-                // Use cancel helper to enable query cancellation during blocking call
-                {
-                    QorePGCancelHelper cancel_helper(conn->get());
-                    res = PQexecParams(conn->get(), sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1);
+                res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
+                if (*xsink) {
+                    return -1;
                 }
             }
         }
@@ -3991,6 +4152,10 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
             v = opths->getKeyValue(PGSQL_OPT_KEEPALIVES_COUNT);
             if (!v.isNothing())
                 opt_keepalives_count = static_cast<int>(v.getAsBigInt());
+            v = opths->getKeyValue(PGSQL_OPT_QUERY_TIMEOUT);
+            if (!v.isNothing() && setOption(PGSQL_OPT_QUERY_TIMEOUT, v, xsink)) {
+                return;
+            }
             v = opths->getKeyValue(PGSQL_OPT_CONNECT_TIMEOUT);
             if (!v.isNothing())
                 opt_connect_timeout = static_cast<int>(v.getAsBigInt());
@@ -4129,12 +4294,9 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
         }
     }
 
-    // Discover extension types (pgvector, etc.) - non-fatal if it fails
+    // Missing extension types are optional. Preserve a cancellation raised while querying the catalog.
     if (!*xsink) {
         discoverExtensionTypes(xsink);
-        if (*xsink) {
-            xsink->clear();
-        }
     }
 }
 
@@ -4142,7 +4304,7 @@ void QorePGConnection::discoverExtensionTypes(ExceptionSink* xsink) {
     const char* sql = "SELECT typname, oid, typarray FROM pg_type "
                       "WHERE typname IN ('vector', 'halfvec', 'sparsevec')";
 
-    PGresult* res = PQexecParams(pc, sql, 0, nullptr, nullptr, nullptr, nullptr, 0);
+    PGresult* res = execQuery(sql, 0, nullptr, nullptr, nullptr, nullptr, 0, xsink);
     if (!res) {
         return;
     }
@@ -4292,10 +4454,9 @@ int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, Excep
     if (qore_check_cancel(xsink)) {
         return -1;
     }
-    std::unique_ptr<PGresult, decltype(&PQclear)> res(nullptr, PQclear);
-    {
-        QorePGCancelHelper cancel_helper(pc);
-        res.reset(PQexec(pc, sql.c_str()));
+    std::unique_ptr<PGresult, decltype(&PQclear)> res(execCommand(sql.c_str(), xsink), PQclear);
+    if (*xsink) {
+        return -1;
     }
     if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
         const char* err = PQerrorMessage(pc);
@@ -4813,10 +4974,9 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         return -1;
     }
 
-    PGresult* result;
-    {
-        QorePGCancelHelper cancel_helper(pc);
-        result = PQexec(pc, encoded->c_str());
+    PGresult* result = execCommand(encoded->c_str(), xsink);
+    if (*xsink) {
+        return -1;
     }
     if (!result) {
         xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s PQexec() returned NULL for native COPY",
@@ -5048,10 +5208,9 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     }
 
     // Execute the COPY command
-    PGresult* res;
-    {
-        QorePGCancelHelper cancel_helper(pc);
-        res = PQexec(pc, sql->c_str());
+    PGresult* res = execCommand(sql->c_str(), xsink);
+    if (*xsink) {
+        return QoreValue();
     }
 
     if (!res) {
@@ -5076,8 +5235,7 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     if (csh.begin(xsink)) {
         // the consumer rejected the stream: end the COPY without sending any data
         PQputCopyEnd(pc, "rejected by the datasource mutation observer");
-        PGresult* rej_res = PQgetResult(pc);
-        if (rej_res) {
+        while (PGresult* rej_res = PQgetResult(pc)) {
             PQclear(rej_res);
         }
         return QoreValue();
@@ -5201,6 +5359,10 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
 
     // consume result
     PGresult* end_res = PQgetResult(pc);
+    // Consume ReadyForQuery before the next synchronous command can use this connection.
+    while (PGresult* extra = PQgetResult(pc)) {
+        PQclear(extra);
+    }
     if (error) {
         // just consume and clear
         if (end_res) {

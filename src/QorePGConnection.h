@@ -458,6 +458,7 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_KEEPALIVES_IDLE     "keepalives-idle"
 #define PGSQL_OPT_KEEPALIVES_INTERVAL "keepalives-interval"
 #define PGSQL_OPT_KEEPALIVES_COUNT    "keepalives-count"
+#define PGSQL_OPT_QUERY_TIMEOUT       "query-timeout"
 #define PGSQL_OPT_CONNECT_TIMEOUT     "connect-timeout"
 #define PGSQL_OPT_TCP_USER_TIMEOUT    "tcp-user-timeout"
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
@@ -559,6 +560,7 @@ protected:
     int opt_keepalives_idle = PGSQL_DEF_KEEPALIVES_IDLE;
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
+    int opt_query_timeout = 0;
     int opt_connect_timeout = PGSQL_DEF_CONNECT_TIMEOUT;
     int opt_tcp_user_timeout = PGSQL_DEF_TCP_USER_TIMEOUT;
     // true if tcp-user-timeout was set explicitly in the datasource options; an explicit value is
@@ -730,6 +732,16 @@ public:
             opt_keepalives_count = static_cast<int>(val.getAsBigInt());
             return 0;
         }
+        if (!strcasecmp(opt, PGSQL_OPT_QUERY_TIMEOUT)) {
+            int64 timeout = val.getAsBigInt();
+            if (timeout < 0 || timeout > INT_MAX) {
+                xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "query-timeout must be 0 through %d milliseconds",
+                    INT_MAX);
+                return -1;
+            }
+            opt_query_timeout = static_cast<int>(timeout);
+            return 0;
+        }
         if (!strcasecmp(opt, PGSQL_OPT_CONNECT_TIMEOUT)) {
             opt_connect_timeout = static_cast<int>(val.getAsBigInt());
             return 0;
@@ -812,6 +824,8 @@ public:
             return static_cast<int64>(opt_keepalives_count);
         if (!strcasecmp(opt, PGSQL_OPT_CONNECT_TIMEOUT))
             return static_cast<int64>(opt_connect_timeout);
+        if (!strcasecmp(opt, PGSQL_OPT_QUERY_TIMEOUT))
+            return static_cast<int64>(opt_query_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
             return static_cast<int64>(opt_tcp_user_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME))
@@ -888,6 +902,14 @@ public:
         @return 0 if nothing had to be done or the connection was reset, -1 for error (exception raised)
     */
     DLLLOCAL int checkStandbyReadOnly(const PGresult* res, ExceptionSink* xsink);
+
+    //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
+    DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+
+    DLLLOCAL PGresult* execCommand(const char* sql, ExceptionSink* xsink) {
+        return execQuery(sql, -1, nullptr, nullptr, nullptr, nullptr, 0, xsink);
+    }
 
     DLLLOCAL PGconn* get() const {
         return pc;
