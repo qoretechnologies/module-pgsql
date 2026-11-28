@@ -81,11 +81,14 @@ public:
         // Let the server quote the identifier in the client's encoding and check its actual identifier limit.
         PGconn* pc = connection();
         const char* value = name->c_str();
-        QorePGCancelHelper cancel(pc);
+        QorePGConnection* conn = ds->getPrivateData<QorePGConnection>();
         using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
-        Result quoted(PQexecParams(pc, "select pg_catalog.quote_ident($1) where pg_catalog.octet_length($1) "
-            "<= pg_catalog.current_setting('max_identifier_length')::int", 1, nullptr, &value, nullptr, nullptr, 0),
+        Result quoted(conn->execQuery("select pg_catalog.quote_ident($1) where pg_catalog.octet_length($1) "
+            "<= pg_catalog.current_setting('max_identifier_length')::int", 1, nullptr, &value, nullptr, nullptr, 0, xsink),
             PQclear);
+        if (*xsink) {
+            return false;
+        }
         if (PQresultStatus(quoted.get()) != PGRES_TUPLES_OK) {
             xsink->raiseException("PGSQL-LISTENER-ERROR", "cannot prepare LISTEN: %s", PQerrorMessage(pc));
             return false;
@@ -95,7 +98,10 @@ public:
             return false;
         }
         std::string sql = std::string("LISTEN ") + PQgetvalue(quoted.get(), 0, 0);
-        Result result(PQexec(pc, sql.c_str()), PQclear);
+        Result result(conn->execCommand(sql.c_str(), xsink), PQclear);
+        if (*xsink) {
+            return false;
+        }
         if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
             xsink->raiseException("PGSQL-LISTENER-ERROR", "LISTEN failed: %s", PQerrorMessage(pc));
             return false;

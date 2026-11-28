@@ -16,6 +16,14 @@
     - \c "keepalives-idle": an integer option (default: \c 60) giving the number of seconds of connection idle time before the first TCP keepalive probe is sent (libpq \c keepalives_idle)
     - \c "keepalives-interval": an integer option (default: \c 10) giving the number of seconds between TCP keepalive probes after the first (libpq \c keepalives_interval)
     - \c "keepalives-count": an integer option (default: \c 3) giving the number of unacknowledged TCP keepalive probes after which the connection is considered dead (libpq \c keepalives_count)
+    - \c "query-timeout": maximum milliseconds to wait for a synchronous SQL command. Zero (the default) disables the
+      deadline. With %Qore 3.0 or later, thread cancellation, program interruption and expiry of this deadline interrupt
+      a server wait, including a lock wait. Expiry raises \c DBI:PGSQL:QUERY-TIMEOUT. After PostgreSQL acknowledges the
+      interrupt the same session can execute another query. An interrupted transaction requires a rollback. If the
+      server fails to complete cancellation, the driver closes the session and a subsequent command raises
+      \c DBI:PGSQL:CONNECTION-ERROR. Close and reopen the datasource to establish a new session.
+      With libpq 17 or later, the cancel exchange and draining the result share a one-second grace period. Earlier
+      libpq versions send the cancel request synchronously, subject to the connection's network timeouts.
     - \c "connect-timeout": an integer option (default: \c 0) giving the maximum time in seconds for each connection endpoint (libpq \c connect_timeout); a timed-out host is skipped and the remaining hosts are tried with a fresh timeout. \c 0 means no client-side limit
     - \c "tcp-user-timeout": an integer option (default: \c 30000) giving the maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq \c tcp_user_timeout, the \c TCP_USER_TIMEOUT socket option); this bounds how long a query in flight blocks when the server's host disappears without closing the connection; \c 0 uses the operating-system default; see @ref pgsql_connection_options
     - \c "application-name": a string option (unset by default) giving an application name reported to the server and shown in \c pg_stat_activity.application_name (libpq \c application_name); useful for identifying which client or connection pool owns each backend
