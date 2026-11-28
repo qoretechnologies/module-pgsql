@@ -3575,7 +3575,7 @@ bool QorePgsqlStatement::checkIntegerDateTimes(ExceptionSink *xsink) {
 
     ExecStatusType rc = PQresultStatus(tres);
     if (rc != PGRES_COMMAND_OK && rc != PGRES_TUPLES_OK) {
-        const char* err = PQerrorMessage(conn->get());
+        const char* err = conn->getErrorMessage(tres);
         const char* e;
         if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8))
             e = err + 8;
@@ -4459,7 +4459,7 @@ int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, Excep
         return -1;
     }
     if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
-        const char* err = PQerrorMessage(pc);
+        const char* err = getErrorMessage(res.get());
         if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8)) {
             err += 8;
         }

@@ -241,7 +241,14 @@ public class PgsqlNativeBulkLoadTest inherits QUnit::Test {
         # when the protocol is finalized.  The driver must still clear its session state.
         assertTrue(ds.bulkLoadBegin(TableName, ("int_col",), NOTHING));
         ds.bulkLoadRows({"int_col": (1, 2)});
-        assertThrows("DBI:PGSQL:ERROR", sub () { ds.bulkLoadEnd(True); });
+        try {
+            ds.bulkLoadEnd(True);
+            fail("PostgreSQL accepted NULL in a required COPY column");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI:PGSQL:ERROR", ex.err);
+            assertEq("23502", ex.arg.alterr);
+            assertTrue(ex.desc =~ /text_col/, "COPY completion reports the failing column");
+        }
         ds.rollback();
 
         assertTrue(ds.bulkLoadBegin(TableName, ("int_col", "text_col"), NOTHING));

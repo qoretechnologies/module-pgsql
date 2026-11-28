@@ -79,7 +79,6 @@ public:
             return false;
         }
         // Let the server quote the identifier in the client's encoding and check its actual identifier limit.
-        PGconn* pc = connection();
         const char* value = name->c_str();
         QorePGConnection* conn = ds->getPrivateData<QorePGConnection>();
         using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
@@ -90,7 +89,8 @@ public:
             return false;
         }
         if (PQresultStatus(quoted.get()) != PGRES_TUPLES_OK) {
-            xsink->raiseException("PGSQL-LISTENER-ERROR", "cannot prepare LISTEN: %s", PQerrorMessage(pc));
+            xsink->raiseException("PGSQL-LISTENER-ERROR", "cannot prepare LISTEN: %s",
+                conn->getErrorMessage(quoted.get()));
             return false;
         }
         if (!PQntuples(quoted.get())) {
@@ -103,7 +103,7 @@ public:
             return false;
         }
         if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
-            xsink->raiseException("PGSQL-LISTENER-ERROR", "LISTEN failed: %s", PQerrorMessage(pc));
+            xsink->raiseException("PGSQL-LISTENER-ERROR", "LISTEN failed: %s", conn->getErrorMessage(result.get()));
             return false;
         }
         return true;
