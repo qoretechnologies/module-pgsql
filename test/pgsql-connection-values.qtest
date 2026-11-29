@@ -173,6 +173,20 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
     wrongPassword() {
         checkSetup();
         string wrong = "QmBad" + get_random_string(12) + "9z";
+        # a server that does not check passwords for the test's connections (trust authentication, as in some CI
+        # images) accepts a wrong one: the case then has no error to check
+        bool accepted;
+        try {
+            Datasource ds(connstr(role, wrong, cfg.db));
+            ds.open();
+            ds.close();
+            accepted = True;
+        } catch (hash<ExceptionInfo> ex) {
+            # the error is checked below
+        }
+        if (accepted) {
+            testSkip("the server does not check passwords for this connection (trust authentication)");
+        }
         hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
             Datasource ds(connstr(role, wrong, cfg.db));
             ds.open();
