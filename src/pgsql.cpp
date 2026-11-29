@@ -449,8 +449,12 @@ static int pgsql_get_targets(Datasource* ds, std::vector<PgsqlTarget>& targets, 
                 // a libpq without UNIX sockets (Windows) connects to localhost by TCP
                 t.socket = t.host[0] == '/';
             } else if (t.host[0] == '@') {
+                // the host is a value of the datasource, which is masked
+                std::string shown = t.host;
+                qore_pgsql_redact::redact(shown, qore_pgsql_redact::get_secrets(ds->getUsername(),
+                    ds->getPassword(), ds->getDBName(), ds->getHostName(), ds->getPort()));
                 xsink->raiseException("NETWORK-ACCESS-DENIED", "the PostgreSQL connection uses the abstract UNIX "
-                    "socket '%s', which cannot be checked against the sandbox", t.host.c_str());
+                    "socket '%s', which cannot be checked against the sandbox", shown.c_str());
                 return -1;
             } else if (t.host[0] == '/') {
                 t.socket = true;
@@ -577,8 +581,8 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
 #endif
 
 static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
-    printd(5, "qore_pgsql_open() datasource %08p for DB=%s\n", ds,
-        ds->getDBName() ? ds->getDBName() : "unknown");
+    // the debug output does not name the connection's values
+    printd(5, "qore_pgsql_open() datasource %p\n", ds);
 
     // string for connection arguments
     QoreString lstr;

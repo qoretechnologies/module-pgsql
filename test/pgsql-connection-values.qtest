@@ -1,0 +1,376 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  pgsql-connection-values.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    The driver's exceptions do not show the connection's user name, password, database or host (qore#6992): the
+    driver's own descriptions do not name them, and they are masked in the messages of libpq and of the server, which
+    keep their diagnostic.  The test creates a login role with a distinctive name and password of its own (it needs
+    CREATEROLE in QORE_DB_CONNSTR_PGSQL) and drops it at the end.
+*/
+
+%modern
+
+%requires qore >= 3.0
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires Util
+%requires pgsql
+
+%exec-class PgsqlConnectionValuesTest
+
+class PgsqlConnectionValuesTest inherits QUnit::Test {
+    private {
+        # the admin connection (QORE_DB_CONNSTR_PGSQL)
+        Datasource admin;
+        # the parts of QORE_DB_CONNSTR_PGSQL
+        hash<auto> cfg;
+        # the role of the test, with a mixed-case name, and its password
+        string role;
+        string pass;
+        # the connection values that must not appear in exceptions
+        list<string> values;
+        bool have_role = False;
+    }
+
+    constructor() : QUnit::Test("PostgreSQL connection values in messages", "1.0", \ARGV) {
+        addTestCase("a wrong password for an existing role", \wrongPassword());
+        addTestCase("a nonexistent role", \unknownRole());
+        addTestCase("a nonexistent database", \unknownDatabase());
+        addTestCase("a role name that the server truncates", \longRole());
+        addTestCase("a host name that does not resolve", \unresolvableHost());
+        addTestCase("a numeric host that refuses the connection", \refusedNumericHost());
+        addTestCase("bind errors", \bindErrors());
+        addTestCase("select row errors", \selectRowError());
+        addTestCase("COPY errors", \copyErrors());
+        addTestCase("bulk load errors", \bulkErrors());
+        addTestCase("encoding errors", \encodingError());
+        addTestCase("time zone errors", \timeZoneError());
+        addTestCase("server errors that name the connection's values", \serverErrors());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        *string cs = ENV.QORE_DB_CONNSTR_PGSQL;
+        if (!cs) {
+            return;
+        }
+        cfg = parse_datasource(cs);
+        admin = new Datasource(cs);
+        string sfx = get_random_string(8);
+        # a mixed-case role name (quoted) and a password that has letters and digits
+        role = "QoreMaskRole_" + sfx;
+        pass = "QmPw" + get_random_string(12) + "7x";
+        try {
+            admin.exec(sprintf("create role \"%s\" login password '%s'", role, pass));
+            admin.commit();
+            have_role = True;
+        } catch (hash<ExceptionInfo> ex) {
+            admin.rollback();
+            printf("cannot create a test role (CREATEROLE is needed): %s: %s\n", ex.err, ex.desc);
+        }
+        values = (role, pass, cfg.db);
+        if (cfg.host) {
+            values += cfg.host;
+        }
+    }
+
+    globalTearDown() {
+        if (have_role) {
+            admin.exec(sprintf("drop role if exists \"%s\"", role));
+            admin.commit();
+        }
+    }
+
+    private checkSetup() {
+        if (!admin) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        if (!have_role) {
+            testSkip("the user of QORE_DB_CONNSTR_PGSQL cannot create a role");
+        }
+    }
+
+    # returns a connection string with the given values; the host and port of QORE_DB_CONNSTR_PGSQL if not given
+    private string connstr(string user, string pw, string db, *string host, *int port, *string enc) {
+        string str = sprintf("pgsql:%s/%s@%s", user, pw, db);
+        if (enc) {
+            str += sprintf("(%s)", enc);
+        }
+        if (!host) {
+            host = cfg.host;
+        }
+        if (!port) {
+            port = cfg.port;
+        }
+        if (host) {
+            str += "%" + host;
+            if (port) {
+                str += sprintf(":%d", port);
+            }
+        }
+        return str;
+    }
+
+    private Datasource roleDs(*string enc) {
+        return new Datasource(connstr(role, pass, cfg.db, NOTHING, NOTHING, enc));
+    }
+
+    # returns True if the character can be part of a PostgreSQL identifier (non-ASCII characters can)
+    private static bool isIdentChar(*string c) {
+        return exists c && (c =~ /^[a-z0-9_$]$/ || c.size() > 1);
+    }
+
+    # returns True if the text has the value where it is not a part of a longer identifier (case-insensitive), so
+    # that a value next to punctuation, as in "role.t" or "host-1", is found
+    private static bool hasValue(string text, string value) {
+        string t = text.lwr();
+        string v = value.lwr();
+        int start = 0;
+        while (True) {
+            int i = t.find(v, start);
+            if (i < 0) {
+                return False;
+            }
+            *string before = i ? t.substr(i - 1, 1) : NOTHING;
+            *string after = t.substr(i + v.length(), 1);
+            if ((!isIdentChar(v.substr(0, 1)) || !isIdentChar(before))
+                && (!isIdentChar(v.substr(-1)) || !isIdentChar(after))) {
+                return True;
+            }
+            start = i + 1;
+        }
+    }
+
+    # checks that no connection value is in the exception or in any exception chained to it
+    private checkMasked(hash<ExceptionInfo> ex, string label, list<string> vals = values) {
+        *hash<ExceptionInfo> e = ex;
+        while (e) {
+            string arg = sprintf("%y", e.arg);
+            foreach string v in (vals) {
+                assertFalse(hasValue(e.desc, v), sprintf("%s: %s: the description does not show a connection value: "
+                    "%y", label, e.err, e.desc));
+                assertFalse(hasValue(arg, v), sprintf("%s: %s: the argument does not show a connection value: %s",
+                    label, e.err, arg));
+            }
+            e = e.next;
+        }
+    }
+
+    # runs the code, which must raise the exception, and checks it; returns the exception
+    private hash<ExceptionInfo> expect(string err, code c, string label, list<string> vals = values) {
+        try {
+            c();
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(err, ex.err, label + ": " + ex.desc);
+            checkMasked(ex, label, vals);
+            return ex;
+        }
+        fail(label + ": no exception was raised");
+    }
+
+    wrongPassword() {
+        checkSetup();
+        string wrong = "QmBad" + get_random_string(12) + "9z";
+        # a server that does not check passwords for the test's connections (trust authentication, as in some CI
+        # images) accepts a wrong one: the case then has no error to check
+        bool accepted;
+        try {
+            Datasource ds(connstr(role, wrong, cfg.db));
+            ds.open();
+            ds.close();
+            accepted = True;
+        } catch (hash<ExceptionInfo> ex) {
+            # the error is checked below
+        }
+        if (accepted) {
+            testSkip("the server does not check passwords for this connection (trust authentication)");
+        }
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(role, wrong, cfg.db));
+            ds.open();
+        }, "wrong password", values + wrong);
+        # the diagnostic is kept
+        assertRegex("FATAL: +password authentication failed for user \"\\*\\*\\*\\*\"", ex.desc);
+    }
+
+    unknownRole() {
+        checkSetup();
+        string unknown = "QoreMaskNoRole_" + get_random_string(8);
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(unknown, pass, cfg.db));
+            ds.open();
+        }, "unknown role", values + unknown);
+        # with password authentication, the server does not say that the role does not exist
+        assertRegex("FATAL: +(password authentication failed for user|role) \"\\*\\*\\*\\*\"", ex.desc);
+    }
+
+    unknownDatabase() {
+        checkSetup();
+        string unknown = "QoreMaskNoDb_" + get_random_string(8);
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(role, pass, unknown));
+            ds.open();
+        }, "unknown database", values + unknown);
+        assertRegex("FATAL: +database \"\\*\\*\\*\\*\" does not exist", ex.desc);
+    }
+
+    longRole() {
+        checkSetup();
+        # the server truncates a role name longer than 63 bytes (NAMEDATALEN - 1) and shows it truncated
+        string unknown = "QoreMaskLongRole_" + get_random_string(53);
+        assertEq(70, unknown.size());
+        string truncated = unknown.substr(0, 63);
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(unknown, pass, cfg.db));
+            ds.open();
+        }, "long role", values + (unknown, truncated));
+        assertRegex("FATAL: +(password authentication failed for user|role) \"\\*\\*\\*\\*\"", ex.desc);
+    }
+
+    unresolvableHost() {
+        checkSetup();
+        # a reserved top-level domain that never resolves
+        string host = "qore-mask-host-" + get_random_string(8).lwr() + ".invalid";
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(role, pass, cfg.db, host, 5432));
+            ds.open();
+        }, "unresolvable host", values + host);
+        assertRegex("could not translate host name \"\\*\\*\\*\\*\" to address", ex.desc);
+    }
+
+    refusedNumericHost() {
+        checkSetup();
+        # a bound socket that does not listen refuses connections
+        Socket sock();
+        sock.bind("127.0.0.1:0", True);
+        int port = sock.getSocketInfo().port;
+        on_exit sock.close();
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(role, pass, cfg.db, "127.0.0.1", port));
+            ds.open();
+        }, "refused numeric host", values + "127.0.0.1");
+        # the port on its own is kept
+        assertRegex("connection to server at \"\\*\\*\\*\\*\", port " + port + " failed", ex.desc);
+        assertRegex("Connection refused", ex.desc);
+    }
+
+    bindErrors() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        expect("DBI:PGSQL:EXEC-EXCEPTION", sub () { ds.exec("select %v", new Mutex()); ds.rollback(); },
+            "unknown bind type");
+        ds.rollback();
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ARRAY-BIND-ERROR", sub () {
+            ds.exec("select %v::int, %v::int", (1, 2), (1, 2, 3));
+        }, "array bind size");
+        assertRegex("^array bind size mismatch", ex.desc);
+        ds.rollback();
+        expect("DBI:PGSQL:ARRAY-BIND-ERROR", sub () {
+            ds.exec("select %v::int, %v::int", (1, 2), ());
+        }, "array bind empty list");
+        ds.rollback();
+    }
+
+    selectRowError() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        hash<ExceptionInfo> ex = expect("DBI-SELECT-ROW-ERROR", sub () {
+            ds.selectRow("select * from (values (1), (2)) as v(x)");
+        }, "select row");
+        assertRegex("^SQL passed to selectRow\\(\\) returned more than 1 row", ex.desc);
+        ds.rollback();
+    }
+
+    copyErrors() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        ds.exec("create temporary table qore_mask_copy (id int)");
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:COPY-ERROR", sub () { ds.exec("copy qore_mask_copy from stdin"); },
+            "COPY without data");
+        assertRegex("^COPY FROM STDIN requires a hash-of-lists argument", ex.desc);
+        expect("DBI:PGSQL:COPY-ERROR", sub () { ds.exec("copy qore_mask_copy from stdin", 1); },
+            "COPY with a non-hash argument");
+        ds.rollback();
+    }
+
+    bulkErrors() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        ds.exec("create temporary table qore_mask_bulk (id int)");
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:COPY-ERROR", sub () {
+            ds.bulkLoadBegin("qore_mask_bulk", ("id",), {"stream_bounds": 1});
+        }, "bulk option");
+        assertRegex("^native COPY option 'stream_bounds' must be boolean", ex.desc);
+        # a COPY error raised by the server is passed through with the connection's values masked
+        assertTrue(ds.bulkLoadBegin("qore_mask_bulk", ("id",), NOTHING));
+        ds.bulkLoadRows({"id": ("x",)});
+        ex = expect("DBI:PGSQL:ERROR", sub () { ds.bulkLoadEnd(True); }, "bulk end");
+        assertEq("22P02", ex.arg.alterr);
+        ds.rollback();
+    }
+
+    encodingError() {
+        checkSetup();
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ENCODING-ERROR", sub () {
+            Datasource ds = roleDs("qore_mask_bogus_enc");
+            ds.open();
+        }, "encoding");
+        assertRegex("^invalid PostgreSQL encoding 'qore_mask_bogus_enc'", ex.desc);
+    }
+
+    timeZoneError() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        ds.beginTransaction();
+        try {
+            ds.exec("select * from qore_mask_no_such_table");
+        } catch (hash<ExceptionInfo> ex) {
+        }
+        # the zone cannot be set in an aborted transaction
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:TIMEZONE-ERROR", sub () {
+            ds.setOption("timezone", "Asia/Kathmandu");
+        }, "time zone");
+        assertRegex("^cannot set the session time zone to 'Asia/Kathmandu': current transaction is aborted",
+            ex.desc);
+        ds.rollback();
+    }
+
+    serverErrors() {
+        checkSetup();
+        Datasource ds = roleDs();
+        on_exit ds.close();
+        # the role as a quoted schema name, and unquoted, as the server folds it to lower case
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () { ds.exec(sprintf("select * from \"%s\".t", role)); },
+            "quoted role name");
+        assertRegex("relation \"\\*\\*\\*\\*\\.t\" does not exist", ex.desc);
+        assertEq("42P01", ex.arg.alterr);
+        assertRegex("relation \"\\*\\*\\*\\*\\.t\" does not exist", ex.arg.alterr_diag);
+        ds.rollback();
+        ex = expect("DBI:PGSQL:ERROR", sub () { ds.exec(sprintf("select * from %s.t", role)); },
+            "unquoted role name");
+        assertRegex("relation \"\\*\\*\\*\\*\\.t\" does not exist", ex.desc);
+        ds.rollback();
+        # the password as a name
+        ex = expect("DBI:PGSQL:ERROR", sub () { ds.exec(sprintf("select * from \"%s\"", pass)); }, "password");
+        assertRegex("relation \"\\*\\*\\*\\*\" does not exist", ex.desc);
+        ds.rollback();
+        # the database in a qualified name
+        ex = expect("DBI:PGSQL:ERROR", sub () { ds.exec(sprintf("select * from x.%s.public.t", cfg.db)); },
+            "database");
+        assertRegex("improper qualified name \\(too many dotted names\\): x\\.\\*\\*\\*\\*\\.public\\.t",
+            ex.desc);
+        ds.rollback();
+        # a longer name that starts with the role name is not masked
+        ex = expect("DBI:PGSQL:ERROR", sub () { ds.exec(sprintf("select * from \"%sX\"", role)); },
+            "longer name", ());
+        assertRegex(sprintf("relation \"%sX\" does not exist", role), ex.desc);
+        ds.rollback();
+    }
+}

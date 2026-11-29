@@ -1,6 +1,7 @@
 #!/usr/bin/env qore
 # Copyright 2026 Qore Technologies, s.r.o.
 %modern
+%prepend-module-path "${SCRIPT_DIR}/../build"
 %requires QUnit
 %try-module pgsql
 %define NoPgsql

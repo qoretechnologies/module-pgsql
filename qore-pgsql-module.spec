@@ -77,7 +77,7 @@ chmod 755 %{buildroot}%{_libdir}/qore-modules/pgsql-api-*.qmod
 install -d %{buildroot}%{_docdir}/%{name}-doc
 cp -a build/docs/pgsql/html %{buildroot}%{_docdir}/%{name}-doc/
 install -d %{buildroot}%{_docdir}/%{name}-doc/examples/test
-install -m644 test/*.qtest test/*.q %{buildroot}%{_docdir}/%{name}-doc/examples/test/
+install -m644 test/*.qtest test/*.q test/*.cpp %{buildroot}%{_docdir}/%{name}-doc/examples/test/
 hardlink -t -O %{buildroot}%{_docdir}/%{name}-doc
 %endif
 %check

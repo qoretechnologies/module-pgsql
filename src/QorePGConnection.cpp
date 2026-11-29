@@ -573,7 +573,8 @@ int QorePGTimeZoneSpec::setFromZone(const AbstractQoreZoneInfo* tz) {
     return 0;
 }
 
-int QorePGTimeZoneSpec::getSql(PGconn* pc, std::string& sql, ExceptionSink* xsink) const {
+int QorePGTimeZoneSpec::getSql(const QorePGConnection& conn, PGconn* pc, std::string& sql,
+        ExceptionSink* xsink) const {
     if (is_offset) {
         // a quoted offset is a POSIX zone, where the sign is inverted (positive is west of UTC); an INTERVAL is
         // an offset east of UTC as in Qore
@@ -587,7 +588,7 @@ int QorePGTimeZoneSpec::getSql(PGconn* pc, std::string& sql, ExceptionSink* xsin
         PQfreemem);
     if (!literal) {
         xsink->raiseException("DBI:PGSQL:TIMEZONE-ERROR", "cannot quote time zone region '%s': %s", region.c_str(),
-            PQerrorMessage(pc));
+            conn.redacted(PQerrorMessage(pc)).c_str());
         return -1;
     }
     sql = "SET TIME ZONE ";
@@ -2256,8 +2257,8 @@ QoreHashNode* QorePgsqlStatement::getSingleRow(ExceptionSink* xsink, int row) {
     if (!e)
         return nullptr;
     if (e > 1) {
-        xsink->raiseException("DBI-SELECT-ROW-ERROR", "%s: SQL passed to selectRow() returned more than 1 row (%d "
-            "rows in result set)", conn->getServerDesc(), e);
+        xsink->raiseException("DBI-SELECT-ROW-ERROR", "SQL passed to selectRow() returned more than 1 row (%d "
+            "rows in result set)", e);
         return nullptr;
     }
 
@@ -2860,8 +2861,8 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
             if (array_size == -1) {
                 array_size = 0;
             } else if (array_size != 0) {
-                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "%s: array bind size mismatch: "
-                    "expected %d elements, but got an empty list", conn->getServerDesc(), array_size);
+                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                    "expected %d elements, but got an empty list", array_size);
                 return -1;
             }
             return 0;
@@ -2871,8 +2872,8 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
         if (array_size == -1) {
             array_size = lsize;
         } else if (array_size != lsize) {
-            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "%s: array bind size mismatch: "
-                "expected %d elements, but got %d", conn->getServerDesc(), array_size, lsize);
+            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                "expected %d elements, but got %d", array_size, lsize);
             return -1;
         }
         std::unique_ptr<QorePGBindArray> ba(new QorePGBindArray(conn));
@@ -2928,9 +2929,9 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                 default:
                     paramTypes[nParams] = 0;
                     paramValues[nParams] = 0;
-                    xsink->raiseException("DBI:PGSQL:EXEC-EXCEPTION", "%s: expecting type 'list' for array bind; for "
+                    xsink->raiseException("DBI:PGSQL:EXEC-EXCEPTION", "expecting type 'list' for array bind; for "
                         "type '%s' instead; use pgsql_bind_array() to bind array values with this driver",
-                        conn->getServerDesc(), t.getTypeName());
+                        t.getTypeName());
                     ++nParams;
                     return -1;
             }
@@ -2994,8 +2995,8 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                         array_size = lsize;
                     } else if (array_size != lsize) {
                         xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR",
-                            "%s: array bind size mismatch: expected %d elements, but got %d",
-                            conn->getServerDesc(), array_size, lsize);
+                            "array bind size mismatch: expected %d elements, but got %d",
+                            array_size, lsize);
                         ++nParams;
                         return -1;
                     }
@@ -3090,8 +3091,7 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
 
     paramTypes[nParams] = 0;
     paramValues[nParams] = 0;
-    xsink->raiseException("DBI:PGSQL:EXEC-EXCEPTION", "%s: don't know how to bind type '%s'", conn->getServerDesc(),
-        v.getTypeName());
+    xsink->raiseException("DBI:PGSQL:EXEC-EXCEPTION", "don't know how to bind type '%s'", v.getTypeName());
 
     nParams++;
     return -1;
@@ -3575,13 +3575,9 @@ bool QorePgsqlStatement::checkIntegerDateTimes(ExceptionSink *xsink) {
 
     ExecStatusType rc = PQresultStatus(tres);
     if (rc != PGRES_COMMAND_OK && rc != PGRES_TUPLES_OK) {
-        const char* err = conn->getErrorMessage(tres);
-        const char* e;
-        if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8))
-            e = err + 8;
-        else
-            e = err;
-        QoreString desc(e);
+        std::string err = conn->getRedactedErrorMessage(tres);
+        size_t start = (!err.compare(0, 8, "ERROR:  ") || !err.compare(0, 8, "FATAL:  ")) ? 8 : 0;
+        QoreString desc(err.c_str() + start);
         desc.chomp();
         xsink->raiseException("DBI:PGSQL:ERROR", "Error determining binary date/time format: %s", desc.c_str());
         return false;
@@ -3612,17 +3608,17 @@ int QorePGConnection::readMoneyFracDigits(ExceptionSink* xsink) {
         return -1;
     }
     if (!tres) {
-        xsink->raiseException("DBI:PGSQL:ERROR", "%s: error determining the fractional digits of money values: "
-            "PQexecParams() returned NULL", getServerDesc());
+        xsink->raiseException("DBI:PGSQL:ERROR", "error determining the fractional digits of money values: "
+            "PQexecParams() returned NULL");
         return -1;
     }
     ON_BLOCK_EXIT(PQclear, tres);
 
     if (PQresultStatus(tres) != PGRES_TUPLES_OK) {
-        QoreString desc(PQresultErrorMessage(tres));
+        QoreString desc(getRedactedErrorMessage(tres).c_str());
         desc.chomp();
-        xsink->raiseException("DBI:PGSQL:ERROR", "%s: error determining the fractional digits of money values: %s",
-            getServerDesc(), desc.c_str());
+        xsink->raiseException("DBI:PGSQL:ERROR", "error determining the fractional digits of money values: %s",
+            desc.c_str());
         return -1;
     }
 
@@ -3636,8 +3632,8 @@ int QorePGConnection::readMoneyFracDigits(ExceptionSink* xsink) {
         ++digits;
     }
     if (scale != 1) {
-        xsink->raiseException("DBI:PGSQL:ERROR", "%s: error determining the fractional digits of money values: "
-            "unexpected result of the query", getServerDesc());
+        xsink->raiseException("DBI:PGSQL:ERROR", "error determining the fractional digits of money values: "
+            "unexpected result of the query");
         return -1;
     }
     money_frac_digits = digits;
@@ -3908,7 +3904,7 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
             // first check if a transaction was in progress
             bool in_trans = conn->wasInTransaction();
             if (in_trans) {
-                QorePGConnection::doLostConnectionError(true, res, xsink);
+                conn->doLostConnectionError(true, res, xsink);
             }
 
             printd(5, "QorePgsqlStatement::execIntern() this: %p connection to server lost (transaction status: %d); "
@@ -3982,7 +3978,8 @@ static void custom_notice_processor(void* ptr, const char* message) {
     QorePGConnection* pc = (QorePGConnection*)ptr;
     // Only print errors, not warnings
     if (strstr(message, "ERROR:") != nullptr) {
-        fprintf(stderr, "%s: %s", pc->getServerDesc(), message);
+        // the message can name the connection's values, which are masked
+        fprintf(stderr, "pgsql: %s", pc->redacted(message).c_str());
     }
 }
 
@@ -4043,6 +4040,10 @@ PgsqlPinnedSockets::~PgsqlPinnedSockets() {
 #ifdef PGSQL_PINNED_SOCKETS
 int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string& port, std::string& host,
         ExceptionSink* xsink) {
+    // the path is in the directory of the datasource's host, which is masked in messages
+    std::string shown_path = path;
+    qore_pgsql_redact::redact(shown_path, qore_pgsql_redact::get_secrets(ds->getUsername(), ds->getPassword(),
+        ds->getDBName(), ds->getHostName(), ds->getPort()));
     std::unique_ptr<Entry> e(new Entry);
     e->pin = qore_dbi_pin_connect_path(ds, path, QSEC_READ | QSEC_WRITE, xsink);
     if (!e->pin) {
@@ -4062,11 +4063,12 @@ int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string&
     if (!have_stat || !S_ISSOCK(sbuf.st_mode)) {
         if (have_stat ? S_ISLNK(sbuf.st_mode) : errno == ELOOP) {
             xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "Access to '%s' denied: the path changed while it was "
-                "checked", path);
+                "checked", shown_path.c_str());
         } else if (have_stat) {
-            xsink->raiseException("DBI:PGSQL:ERROR", "'%s' is not a UNIX socket", path);
+            xsink->raiseException("DBI:PGSQL:ERROR", "'%s' is not a UNIX socket", shown_path.c_str());
         } else {
-            xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot connect to the UNIX socket '%s'", path);
+            xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot connect to the UNIX socket '%s'",
+                shown_path.c_str());
         }
         return -1;
     }
@@ -4077,7 +4079,7 @@ int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string&
     std::string tmpl = parent + "/qore-pgsql-XXXXXX";
     if (!mkdtemp(&tmpl[0])) {
         xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot create a directory in '%s' for the UNIX socket "
-            "'%s'", parent.c_str(), path);
+            "'%s'", parent.c_str(), shown_path.c_str());
         return -1;
     }
     e->name = tmpl.substr(parent.size() + 1);
@@ -4089,7 +4091,7 @@ int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string&
         int err = errno;
         rmdir(tmpl.c_str());
         xsink->raiseErrnoException("DBI:PGSQL:ERROR", err, "cannot set up the directory '%s' for the UNIX socket "
-            "'%s'", tmpl.c_str(), path);
+            "'%s'", tmpl.c_str(), shown_path.c_str());
         return -1;
     }
     // the directory opened is the one created: a directory of this user that nobody else can use (mkdtemp() creates
@@ -4098,26 +4100,26 @@ int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string&
     struct stat dbuf;
     if (fchmod(e->dirfd, S_IRWXU) || fstat(e->dirfd, &dbuf)) {
         xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot set up the directory '%s' for the UNIX socket "
-            "'%s'", tmpl.c_str(), path);
+            "'%s'", tmpl.c_str(), shown_path.c_str());
         return -1;
     }
     if (!S_ISDIR(dbuf.st_mode) || dbuf.st_uid != geteuid() || (dbuf.st_mode & 07777) != S_IRWXU) {
         xsink->raiseException("DBI:PGSQL:ERROR", "cannot set up the directory '%s' for the UNIX socket '%s': it "
-            "changed after it was created", tmpl.c_str(), path);
+            "changed after it was created", tmpl.c_str(), shown_path.c_str());
         return -1;
     }
     std::string target = "/proc/self/fd/" + std::to_string(e->sfd);
     std::string link = ".s.PGSQL." + port;
     if (symlinkat(target.c_str(), e->dirfd, link.c_str())) {
         xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot set up the directory '%s' for the UNIX socket "
-            "'%s'", tmpl.c_str(), path);
+            "'%s'", tmpl.c_str(), shown_path.c_str());
         return -1;
     }
     e->link = link;
     // nothing is added to or removed from the directory
     if (fchmod(e->dirfd, S_IRUSR | S_IXUSR)) {
         xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "cannot set up the directory '%s' for the UNIX socket "
-            "'%s'", tmpl.c_str(), path);
+            "'%s'", tmpl.c_str(), shown_path.c_str());
         return -1;
     }
     host = "/proc/self/fd/" + std::to_string(e->dirfd);
@@ -4127,13 +4129,39 @@ int PgsqlPinnedSockets::add(Datasource* ds, const char* path, const std::string&
 }
 #endif
 
+void QorePGConnection::initSecrets() {
+    secrets = qore_pgsql_redact::get_secrets(ds->getUsername(), ds->getPassword(), ds->getDBName(),
+        ds->getHostName(), ds->getPort());
+}
+
+void QorePGConnection::addConnectionSecrets() {
+    if (!pc) {
+        return;
+    }
+    // the user name and the database that libpq used (ex: from PGUSER, or the system user name when none is
+    // given), and a password from the environment or the password file; the host that libpq takes from its
+    // defaults is not a value of the datasource and is not masked
+    const char* v = PQuser(pc);
+    if (v && *v) {
+        qore_pgsql_redact::add_name(secrets, v);
+    }
+    v = PQdb(pc);
+    if (v && *v) {
+        qore_pgsql_redact::add_name(secrets, v);
+    }
+    qore_pgsql_redact::add_password(secrets, PQpass(pc));
+    qore_pgsql_redact::sort_secrets(secrets);
+}
+
 QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned)
         : ds(d), pinned(std::move(pinned)), pc(nullptr), server_tz(currentTZ()),
-            server_desc("%s:", d->getDriverName()),
             interval_has_day(false),
             integer_datetimes(false),
             numeric_support(OPT_NUM_DEFAULT) {
+    // before anything can raise an error that names a connection value
+    initSecrets();
+
     // resolve libpq connection options from the datasource configuration (falling back to defaults);
     // getOptionHash() returns the raw configured options and does not raise for unset options while
     // the datasource is being opened (Datasource::getOption() would)
@@ -4228,6 +4256,8 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     }
 
     pc = pgsql_connect_cancellable(conninfo.c_str(), opt_connect_timeout, xsink);
+    // the values that libpq used, also from its environment or defaults, are masked in its messages too
+    addConnectionSecrets();
 
     // Check if connection was interrupted or failed
     if (!pc || PQstatus(pc) != CONNECTION_OK) {
@@ -4235,25 +4265,6 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
             doError(nullptr, xsink);
         }
         return;
-    }
-
-    {
-        const char* tstr = d->getUsername();
-        if (tstr && *tstr) {
-            server_desc.concat(tstr);
-        }
-        tstr = d->getDBName();
-        if (tstr && *tstr) {
-            server_desc.sprintf("@%s", tstr);
-        }
-        tstr = d->getHostName();
-        if (tstr && *tstr) {
-            server_desc.sprintf("/%s", tstr);
-        }
-        int port = d->getPort();
-        if (port > 0) {
-            server_desc.sprintf(":%d", port);
-        }
     }
 
     const char* pstr;
@@ -4272,8 +4283,7 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     }
 
     if (PQsetClientEncoding(pc, ds->getDBEncoding())) {
-        xsink->raiseException("DBI:PGSQL:ENCODING-ERROR", "%s: invalid PostgreSQL encoding '%s'", server_desc.c_str(),
-            ds->getDBEncoding());
+        xsink->raiseException("DBI:PGSQL:ENCODING-ERROR", "invalid PostgreSQL encoding '%s'", ds->getDBEncoding());
     }
 
     PQsetNoticeProcessor(pc, custom_notice_processor, this);
@@ -4426,8 +4436,8 @@ int QorePGConnection::setTimeZoneOption(const char* value, ExceptionSink* xsink)
 int QorePGConnection::restoreSession(ExceptionSink* xsink) {
     if (PQsetClientEncoding(pc, ds->getDBEncoding())) {
         QoreStringNode* desc = new QoreStringNode;
-        desc->sprintf("%s: cannot set the client encoding to '%s' after reconnecting: %s", server_desc.c_str(),
-            ds->getDBEncoding(), PQerrorMessage(pc));
+        desc->sprintf("cannot set the client encoding to '%s' after reconnecting: %s", ds->getDBEncoding(),
+            redacted(PQerrorMessage(pc)).c_str());
         desc->chomp();
         xsink->raiseException("DBI:PGSQL:ENCODING-ERROR", desc);
         return -1;
@@ -4451,7 +4461,7 @@ int QorePGConnection::restoreSession(ExceptionSink* xsink) {
 
 int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, ExceptionSink* xsink) {
     std::string sql;
-    if (spec.getSql(pc, sql, xsink)) {
+    if (spec.getSql(*this, pc, sql, xsink)) {
         return -1;
     }
     if (qore_check_cancel(xsink)) {
@@ -4462,13 +4472,10 @@ int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, Excep
         return -1;
     }
     if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
-        const char* err = getErrorMessage(res.get());
-        if (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8)) {
-            err += 8;
-        }
+        std::string err = getRedactedErrorMessage(res.get());
+        size_t start = (!err.compare(0, 8, "ERROR:  ") || !err.compare(0, 8, "FATAL:  ")) ? 8 : 0;
         QoreStringNode* desc = new QoreStringNode;
-        desc->sprintf("%s: cannot set the session time zone to '%s': %s", server_desc.c_str(), spec.name.c_str(),
-            err);
+        desc->sprintf("cannot set the session time zone to '%s': %s", spec.name.c_str(), err.c_str() + start);
         desc->chomp();
         xsink->raiseException("DBI:PGSQL:TIMEZONE-ERROR", desc);
         return -1;
@@ -4872,8 +4879,8 @@ private:
 // has been flushed the result can be drained after a cancellation, just as for a query.
 class PgsqlCopyIo {
 public:
-    PgsqlCopyIo(PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
-        : pc(conn)
+    PgsqlCopyIo(const QorePGConnection& conn_owner, PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
+        : owner(conn_owner), pc(conn)
 #ifdef _QORE_HAS_CANCELLABLE_POLL
         , timeout(timeout_ms), deadline(timeout ? q_clock_getmicros_monotonic() / 1000 + timeout : -1),
         restore(pc && !PQisnonblocking(pc))
@@ -4984,6 +4991,8 @@ public:
     }
 
 private:
+    //! the connection, which masks its values in libpq messages
+    const QorePGConnection& owner;
     PGconn*& pc;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     int timeout;
@@ -5017,7 +5026,8 @@ private:
 
     bool fail(const char* operation, ExceptionSink* xsink) {
         if (!*xsink) {
-            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s failed: %s", operation, PQerrorMessage(pc));
+            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s failed: %s", operation,
+                owner.redacted(PQerrorMessage(pc)).c_str());
         }
         PQfinish(pc);
         pc = nullptr;
@@ -5094,7 +5104,7 @@ static int64 qpgBulkCopyRowCount(const QoreHashNode* rows, size_t expected_colum
 int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode* columns,
         const QoreHashNode* options, ExceptionSink* xsink) {
     if (bulk_copy) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s native COPY is already active", server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "native COPY is already active");
         return -1;
     }
 
@@ -5103,8 +5113,8 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         QoreValue value = options->getKeyValue("stream_bounds");
         if (!value.isNothing()) {
             if (value.getType() != NT_BOOLEAN) {
-                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s native COPY option 'stream_bounds' must be "
-                    "boolean", server_desc.c_str());
+                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "native COPY option 'stream_bounds' must be "
+                    "boolean");
                 return -1;
             }
             stream_bounds = value.getAsBool();
@@ -5122,8 +5132,8 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         }
         QoreValue value = li.getValue();
         if (value.getType() != NT_STRING) {
-            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s native COPY column %d has type '%s'; expected "
-                "string", server_desc.c_str(), static_cast<int>(column + 1), value.getTypeName());
+            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "native COPY column %d has type '%s'; expected "
+                "string", static_cast<int>(column + 1), value.getTypeName());
             return -1;
         }
         if (column) {
@@ -5147,8 +5157,7 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         return -1;
     }
     if (!result) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s PQexec() returned NULL for native COPY",
-            server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "PQexec() returned NULL for native COPY");
         return -1;
     }
     ExecStatusType status = PQresultStatus(result);
@@ -5162,7 +5171,7 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
     std::unique_ptr<QorePGBulkCopyState> state(new QorePGBulkCopyState(ds, column, stream_bounds));
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
     if (state->stream.begin(xsink)) {
-        PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+        PgsqlCopyIo io(*this, pc, opt_query_timeout, xsink);
         io.abort(xsink);
         return -1;
     }
@@ -5173,8 +5182,7 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
 
 int QorePGConnection::bulkLoadRows(const QoreHashNode* rows, ExceptionSink* xsink) {
     if (!bulk_copy) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s no native COPY operation is active",
-            server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "no native COPY operation is active");
         return -1;
     }
 
@@ -5238,12 +5246,12 @@ int QorePGConnection::bulkLoadRows(const QoreHashNode* rows, ExceptionSink* xsin
     }
 
     if (block.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s native COPY block has %zu bytes; libpq accepts at most "
-            "%d bytes per block", server_desc.c_str(), block.size(), std::numeric_limits<int>::max());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "native COPY block has %zu bytes; libpq accepts at most "
+            "%d bytes per block", block.size(), std::numeric_limits<int>::max());
         return -1;
     }
 
-    PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+    PgsqlCopyIo io(*this, pc, opt_query_timeout, xsink);
     if (!io.write(block.c_str(), static_cast<int>(block.size()), xsink) || !io.flush(xsink)) {
         return -1;
     }
@@ -5258,8 +5266,7 @@ int QorePGConnection::bulkLoadRows(const QoreHashNode* rows, ExceptionSink* xsin
 
 int QorePGConnection::bulkLoadEnd(bool success, ExceptionSink* xsink) {
     if (!bulk_copy) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s no native COPY operation is active",
-            server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "no native COPY operation is active");
         return -1;
     }
 
@@ -5270,7 +5277,7 @@ int QorePGConnection::bulkLoadEnd(bool success, ExceptionSink* xsink) {
 
     bool cleanup_ok = true;
     if (pc) {
-        PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+        PgsqlCopyIo io(*this, pc, opt_query_timeout, xsink);
         if (success) {
             std::unique_ptr<PGresult, decltype(&PQclear)> result(io.finish(nullptr, xsink), PQclear);
             if (!result || PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
@@ -5298,16 +5305,16 @@ int QorePGConnection::bulkLoadEnd(bool success, ExceptionSink* xsink) {
 
 QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreListNode* args, ExceptionSink* xsink) {
     if (!args || args->empty()) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: COPY FROM STDIN requires a hash-of-lists argument "
-            "with the data to copy", server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "COPY FROM STDIN requires a hash-of-lists argument "
+            "with the data to copy");
         return QoreValue();
     }
 
     // get the data hash from the first argument
     QoreValue v = args->retrieveEntry(0);
     if (v.getType() != NT_HASH) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: COPY FROM STDIN requires a hash-of-lists argument; "
-            "got type '%s'", server_desc.c_str(), v.getTypeName());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "COPY FROM STDIN requires a hash-of-lists argument; "
+            "got type '%s'", v.getTypeName());
         return QoreValue();
     }
 
@@ -5353,8 +5360,7 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     }
 
     if (!res) {
-        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: PQexec() returned NULL for COPY command",
-            server_desc.c_str());
+        xsink->raiseException("DBI:PGSQL:COPY-ERROR", "PQexec() returned NULL for COPY command");
         return QoreValue();
     }
 
@@ -5366,7 +5372,7 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
     }
     PQclear(res);
     res = nullptr;
-    PgsqlCopyIo io(pc, opt_query_timeout, xsink);
+    PgsqlCopyIo io(*this, pc, opt_query_timeout, xsink);
     if (*xsink) {
         return QoreValue();
     }
@@ -5447,8 +5453,8 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
 
             if (row_buf.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
                 error = true;
-                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: COPY row has %zu bytes; libpq accepts at "
-                    "most %d bytes per call", server_desc.c_str(), row_buf.size(),
+                xsink->raiseException("DBI:PGSQL:COPY-ERROR", "COPY row has %zu bytes; libpq accepts at "
+                    "most %d bytes per call", row_buf.size(),
                     std::numeric_limits<int>::max());
                 break;
             }
@@ -5489,8 +5495,7 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
         csh.setError();
 #endif
         if (!*xsink) {
-            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "%s: PQgetResult() returned NULL after COPY",
-                server_desc.c_str());
+            xsink->raiseException("DBI:PGSQL:COPY-ERROR", "PQgetResult() returned NULL after COPY");
         }
 #ifdef QORE_PGSQL_HAVE_SQL_MUTATION_OBSERVER
         csh.finish(false, xsink);
@@ -5585,8 +5590,7 @@ int QorePGConnection::checkStandbyReadOnly(const PGresult* res, ExceptionSink* x
     return 0;
 }
 
-// static
-QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSink *xsink) {
+QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSink *xsink) const {
     QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
     if (res) {
         // The caller should not free the result directly (char* results).
@@ -5594,7 +5598,8 @@ QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSi
         const char* sql_state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
         const char* sql_diag = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
         arg->setKeyValue("alterr", new QoreStringNode(sql_state), xsink);
-        arg->setKeyValue("alterr_diag", new QoreStringNode(sql_diag), xsink);
+        // the message can name the connection's values, which are masked
+        arg->setKeyValue("alterr_diag", new QoreStringNode(redacted(sql_diag).c_str()), xsink);
     } else {
         // ensure that alterr key is always presented
         arg->setKeyValue("alterr", new QoreStringNode(""), xsink);
@@ -5603,8 +5608,7 @@ QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSi
     return arg;
 }
 
-// static
-void QorePGConnection::doLostConnectionError(bool in_trans, const PGresult* res, ExceptionSink* xsink) {
+void QorePGConnection::doLostConnectionError(bool in_trans, const PGresult* res, ExceptionSink* xsink) const {
     const QoreHashNode* arg = getExceptionArg(res, xsink);
     xsink->raiseExceptionArg("DBI:PGSQL:CONNECTION-ERROR", arg, in_trans
         ? "connection to PostgreSQL database server lost while in a transaction; transaction has been lost"
