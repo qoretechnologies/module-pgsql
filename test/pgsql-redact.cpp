@@ -80,6 +80,10 @@ int main() {
     // a password that is unlikely to be template text is matched exactly, as a whole name
     check("scott", "Tiger123", "orcl", NULL, 0, "x Tiger123 (\"Tiger123\") xTiger123 Tiger1234 TIGER123",
         "x **** (\"****\") xTiger123 Tiger1234 TIGER123", "password exact, whole name");
+    // documented limit: a password is matched as a whole name only, so inside a longer token it stays visible
+    check("scott", "Tiger123", "orcl", NULL, 0, "token xTiger123y Tiger123_x", "token xTiger123y Tiger123_x",
+        "password inside a longer token is not masked (documented limit)");
+
     // a password that may be template text is not masked, as the mask would show it
     check("scott", "password", "orcl", NULL, 0, "password authentication failed", "password authentication failed",
         "password of template text");
@@ -90,6 +94,30 @@ int main() {
     check_bool(password_maskable("authentication"), false, "letters only");
     check_bool(password_maskable("127.0.0.1"), false, "digits and punctuation");
     check_bool(password_maskable("ab-cd-12-x9"), true, "a run with letters and digits");
+
+    // a name longer than 63 bytes is also matched as the server truncates it (NAMEDATALEN - 1)
+    {
+        std::string role70 = "QoreLongRole_" + std::string(57, 'r');
+        std::string trunc = role70.substr(0, 63);
+        check(role70.c_str(), "x", "d", NULL, 0, "password authentication failed for user \"" + trunc + "\"",
+            "password authentication failed for user \"****\"", "role truncated to 63 bytes");
+        check("u", "x", role70.c_str(), NULL, 0, "database \"" + trunc + "\" does not exist",
+            "database \"****\" does not exist", "database truncated to 63 bytes");
+        check(role70.c_str(), "x", "d", NULL, 0, role70 + " " + trunc + "x", "**** " + trunc + "x",
+            "a longer name with the truncated prefix is not masked");
+        // a multibyte character across the limit: cut before it (identifiers) or within it (startup packet)
+        std::string mb = std::string(62, 'a') + "\xc3\xa9" + "tail";
+        std::string cut_char = mb.substr(0, 62);
+        std::string cut_byte = mb.substr(0, 63);
+        check(mb.c_str(), "x", "d", NULL, 0, "role \"" + cut_char + "\" / \"" + cut_byte + "\"",
+            "role \"****\" / \"****\"", "multibyte name truncated at a character or byte boundary");
+        check_bool(utf8_clip(mb, 63) == cut_char, true, "utf8_clip() cuts at a character boundary");
+        check_bool(utf8_clip("short", 63) == "short", true, "utf8_clip() keeps a short value");
+        // exactly 63 bytes: no truncated form is needed
+        std::string role63 = std::string(63, 'q');
+        check(role63.c_str(), "x", "d", NULL, 0, role63 + " " + role63.substr(0, 62), "**** " + role63.substr(0, 62),
+            "a 63-byte name is not truncated");
+    }
 
     // overlapping and adjacent values are masked as one run
     check("foo-bar", "x", "bar-baz", NULL, 0, "foo-bar-baz", "****", "overlapping values");

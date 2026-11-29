@@ -47,7 +47,8 @@
     - the user name and the database are matched without regard to the case of ASCII letters: the server shows a
       role or database name as it is stored, and a statement that names one without quotes refers to it folded to
       lower case; a value with a double quote is also matched with the double quote doubled, as the server quotes
-      identifiers in its messages;
+      identifiers in its messages; a value that is longer than 63 bytes (NAMEDATALEN - 1) is also matched as the
+      server truncates it, so that a message does not show its first 63 bytes;
     - the host is matched without regard to the case of ASCII letters (host names are not case-sensitive); every
       host of a multi-host list (\c host1,host2) is matched, and also with its port where the two are written
       together (\c host:port and <tt>[host]:port</tt>), so that the port does not remain next to the mask; a port
@@ -121,8 +122,25 @@ static inline void add_secret(secret_list_t& secrets, const std::string& value, 
     secrets.push_back({value, kind});
 }
 
-//! adds a name and, if it has a double quote, the name with its double quotes doubled, as the server quotes it
-static inline void add_name(secret_list_t& secrets, const std::string& value) {
+//! the longest name that the server keeps: NAMEDATALEN - 1 bytes; longer user and database names in the startup
+//! packet and longer identifiers in statements are truncated to it
+static constexpr size_t PG_MAX_NAME_LEN = 63;
+
+//! returns \a value cut to at most \a max bytes at a UTF-8 character boundary
+static inline std::string utf8_clip(const std::string& value, size_t max) {
+    if (value.size() <= max) {
+        return value;
+    }
+    size_t len = max;
+    // a continuation byte (10xxxxxx) cannot start a character
+    while (len && (static_cast<unsigned char>(value[len]) & 0xc0) == 0x80) {
+        --len;
+    }
+    return value.substr(0, len);
+}
+
+//! adds a name with its double quotes doubled if it has one, as the server quotes it
+static inline void add_name_forms(secret_list_t& secrets, const std::string& value) {
     add_secret(secrets, value, SecretKind::Name);
     if (value.find('"') != std::string::npos) {
         std::string quoted;
@@ -134,6 +152,17 @@ static inline void add_name(secret_list_t& secrets, const std::string& value) {
             }
         }
         add_secret(secrets, quoted, SecretKind::Name);
+    }
+}
+
+//! adds a name (a user name or a database), also as the server truncates a name that is longer than
+//! PG_MAX_NAME_LEN bytes: at a character boundary (identifiers in statements), or at the byte limit (the user and
+//! database names of the startup packet in some server versions)
+static inline void add_name(secret_list_t& secrets, const std::string& value) {
+    add_name_forms(secrets, value);
+    if (value.size() > PG_MAX_NAME_LEN) {
+        add_name_forms(secrets, utf8_clip(value, PG_MAX_NAME_LEN));
+        add_name_forms(secrets, value.substr(0, PG_MAX_NAME_LEN));
     }
 }
 

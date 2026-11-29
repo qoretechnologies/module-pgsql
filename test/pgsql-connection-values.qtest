@@ -38,6 +38,7 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
         addTestCase("a wrong password for an existing role", \wrongPassword());
         addTestCase("a nonexistent role", \unknownRole());
         addTestCase("a nonexistent database", \unknownDatabase());
+        addTestCase("a role name that the server truncates", \longRole());
         addTestCase("a host name that does not resolve", \unresolvableHost());
         addTestCase("a numeric host that refuses the connection", \refusedNumericHost());
         addTestCase("bind errors", \bindErrors());
@@ -116,7 +117,13 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
         return new Datasource(connstr(role, pass, cfg.db, NOTHING, NOTHING, enc));
     }
 
-    # returns True if the text has the value as a whole word (case-insensitive)
+    # returns True if the character can be part of a PostgreSQL identifier (non-ASCII characters can)
+    private static bool isIdentChar(*string c) {
+        return exists c && (c =~ /^[a-z0-9_$]$/ || c.size() > 1);
+    }
+
+    # returns True if the text has the value where it is not a part of a longer identifier (case-insensitive), so
+    # that a value next to punctuation, as in "role.t" or "host-1", is found
     private static bool hasValue(string text, string value) {
         string t = text.lwr();
         string v = value.lwr();
@@ -128,7 +135,8 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
             }
             *string before = i ? t.substr(i - 1, 1) : NOTHING;
             *string after = t.substr(i + v.length(), 1);
-            if ((!before || before !~ /^[a-z0-9_$.-]$/) && (!after || after !~ /^[a-z0-9_$.-]$/)) {
+            if ((!isIdentChar(v.substr(0, 1)) || !isIdentChar(before))
+                && (!isIdentChar(v.substr(-1)) || !isIdentChar(after))) {
                 return True;
             }
             start = i + 1;
@@ -192,6 +200,19 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
             ds.open();
         }, "unknown database", values + unknown);
         assertRegex("FATAL: +database \"\\*\\*\\*\\*\" does not exist", ex.desc);
+    }
+
+    longRole() {
+        checkSetup();
+        # the server truncates a role name longer than 63 bytes (NAMEDATALEN - 1) and shows it truncated
+        string unknown = "QoreMaskLongRole_" + get_random_string(53);
+        assertEq(70, unknown.size());
+        string truncated = unknown.substr(0, 63);
+        hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
+            Datasource ds(connstr(unknown, pass, cfg.db));
+            ds.open();
+        }, "long role", values + (unknown, truncated));
+        assertRegex("FATAL: +(password authentication failed for user|role) \"\\*\\*\\*\\*\"", ex.desc);
     }
 
     unresolvableHost() {

@@ -126,7 +126,10 @@ if (exists event) {
       that, for example, the host \c 10.0.0.1 does not mask a part of \c 10.0.0.12;
     - the user name and the database are matched without regard to the case of ASCII letters: the server shows a name
       as it is stored, and a statement that names it without quotes refers to it in lower case; a name with a
-      double quote is also matched with the double quote doubled, as the server quotes identifiers;
+      double quote is also matched with the double quote doubled, as the server quotes identifiers; a name longer
+      than 63 bytes is also matched as the server truncates it (to \c NAMEDATALEN - 1 bytes, at a character boundary
+      or at the byte limit), so that, for example, a failed login does not show the first 63 bytes of a long role
+      name;
     - the host is matched without regard to the case of ASCII letters, every host of a multi-host list is matched,
       and a host written together with its port (\c host:port) is masked with the port; a port on its own is not
       masked, nor is the address that libpq shows for a host name that it resolved (only an address that is the
@@ -141,7 +144,9 @@ if (exists event) {
     Limits:
     - a value that is a common word also masks that word where it stands alone in a message (for example, a user
       named \c user masks \c user), which shows that the value is that word;
-    - letters other than ASCII letters are matched exactly, and a value is masked only where it occurs as given;
+    - letters other than ASCII letters are matched exactly, and a value is masked only where it occurs as given (or
+      truncated as described above); a password is masked only as a whole name, so a password that is a part of a
+      longer token in a message (for example in <tt>xSecret123y</tt>) is not masked;
     - exceptions raised by %Qore itself, for example while it checks a connection against the sandbox, are not
       masked by the driver.
 

@@ -573,7 +573,8 @@ int QorePGTimeZoneSpec::setFromZone(const AbstractQoreZoneInfo* tz) {
     return 0;
 }
 
-int QorePGTimeZoneSpec::getSql(PGconn* pc, std::string& sql, ExceptionSink* xsink) const {
+int QorePGTimeZoneSpec::getSql(const QorePGConnection& conn, PGconn* pc, std::string& sql,
+        ExceptionSink* xsink) const {
     if (is_offset) {
         // a quoted offset is a POSIX zone, where the sign is inverted (positive is west of UTC); an INTERVAL is
         // an offset east of UTC as in Qore
@@ -587,7 +588,7 @@ int QorePGTimeZoneSpec::getSql(PGconn* pc, std::string& sql, ExceptionSink* xsin
         PQfreemem);
     if (!literal) {
         xsink->raiseException("DBI:PGSQL:TIMEZONE-ERROR", "cannot quote time zone region '%s': %s", region.c_str(),
-            PQerrorMessage(pc));
+            conn.redacted(PQerrorMessage(pc)).c_str());
         return -1;
     }
     sql = "SET TIME ZONE ";
@@ -4460,7 +4461,7 @@ int QorePGConnection::restoreSession(ExceptionSink* xsink) {
 
 int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, ExceptionSink* xsink) {
     std::string sql;
-    if (spec.getSql(pc, sql, xsink)) {
+    if (spec.getSql(*this, pc, sql, xsink)) {
         return -1;
     }
     if (qore_check_cancel(xsink)) {

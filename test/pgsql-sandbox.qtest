@@ -353,6 +353,12 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
 
     testAbstractSocket() {
         assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(denyTestNet()), dummy({"host": "@qore-test"})));
+        # the host is a value of the datasource, which is not shown (qore#6992)
+        string err = sandboxed(denyTestNet()).callFunction("connect_error",
+            dummy({"host": "@qore-test-abstract-host"}));
+        assertRegex("^NETWORK-ACCESS-DENIED: the PostgreSQL connection uses the abstract UNIX socket '\\*\\*\\*\\*'",
+            err);
+        assertFalse(err =~ /qore-test-abstract-host/, err);
     }
 
     testSocketDir() {

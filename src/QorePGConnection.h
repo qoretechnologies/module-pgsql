@@ -525,7 +525,9 @@ public:
     //! Returns the SET TIME ZONE statement for this zone on the given connection
     /** @return 0 for success, -1 for error (exception raised)
     */
-    DLLLOCAL int getSql(PGconn* pc, std::string& sql, ExceptionSink* xsink) const;
+    /** @param conn the connection, which masks its values in a libpq message
+    */
+    DLLLOCAL int getSql(const QorePGConnection& conn, PGconn* pc, std::string& sql, ExceptionSink* xsink) const;
 
     //! Sets the specification from a client zone (the zone of the Program that opens the connection)
     /** A zone loaded from a file (ex: \c TZ=":/etc/localtime") is named by its path below the zoneinfo directory
