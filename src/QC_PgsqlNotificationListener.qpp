@@ -90,7 +90,7 @@ public:
         }
         if (PQresultStatus(quoted.get()) != PGRES_TUPLES_OK) {
             xsink->raiseException("PGSQL-LISTENER-ERROR", "cannot prepare LISTEN: %s",
-                conn->getErrorMessage(quoted.get()));
+                conn->getRedactedErrorMessage(quoted.get()).c_str());
             return false;
         }
         if (!PQntuples(quoted.get())) {
@@ -103,7 +103,8 @@ public:
             return false;
         }
         if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
-            xsink->raiseException("PGSQL-LISTENER-ERROR", "LISTEN failed: %s", conn->getErrorMessage(result.get()));
+            xsink->raiseException("PGSQL-LISTENER-ERROR", "LISTEN failed: %s",
+                conn->getRedactedErrorMessage(result.get()).c_str());
             return false;
         }
         return true;
@@ -140,7 +141,8 @@ public:
                 return row.release();
             }
             if (PQsocket(pc) < 0 || PQstatus(pc) != CONNECTION_OK) {
-                xsink->raiseException("PGSQL-LISTENER-ERROR", "listener connection lost: %s", PQerrorMessage(pc));
+                xsink->raiseException("PGSQL-LISTENER-ERROR", "listener connection lost: %s",
+                    ds->getPrivateData<QorePGConnection>()->redacted(PQerrorMessage(pc)).c_str());
                 return nullptr;
             }
             int64 remaining = deadline - q_clock_getmicros_monotonic() / 1000;
@@ -176,7 +178,8 @@ public:
             }
             checked_socket = true;
             if (!PQconsumeInput(pc) || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                xsink->raiseException("PGSQL-LISTENER-ERROR", "listener connection lost: %s", PQerrorMessage(pc));
+                xsink->raiseException("PGSQL-LISTENER-ERROR", "listener connection lost: %s",
+                    ds->getPrivateData<QorePGConnection>()->redacted(PQerrorMessage(pc)).c_str());
                 return nullptr;
             }
             // Input can contain notices or a partial message. Keep the original deadline.

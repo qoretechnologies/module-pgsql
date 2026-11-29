@@ -107,6 +107,44 @@ if (exists event) {
     Pinning the connection needs libpq 12 or later; with an older libpq, code governed by a sandbox that restricts
     the network or the filesystem cannot open a connection.
 
+    @section pgsql_connection_values Connection Values in Error Messages
+
+    The driver's exceptions do not show the connection's user name, password, database or host.  The driver's own
+    descriptions do not name them, and they are masked as \c **** in the messages of libpq and of the server (in the
+    exception description and in the \c alterr_diag key of its argument), which can name them: for example
+    <tt>connection to server at "****", port 5432 failed: FATAL:  password authentication failed for user
+    "****"</tt>, <tt>FATAL:  database "****" does not exist</tt>, <tt>could not translate host name "****" to
+    address</tt>, or <tt>relation "****.t" does not exist</tt> for a schema named after the user.  The rest of the
+    message and its \c SQLSTATE (the \c alterr key) are kept.  The user name and the database that libpq used when
+    the datasource gives none (from \c PGUSER or the system user name, for example) and a password from the
+    environment or the password file are masked as well.
+
+    How the values are matched:
+    - every value is matched only as a whole name: the user name, the database and the password are not masked where
+      they are a part of a longer identifier (letters, digits, \c _, \c $ and non-ASCII characters), and a host is
+      not masked where it is a part of a longer host name or address (letters, digits, \c -, \c . and \c _), so
+      that, for example, the host \c 10.0.0.1 does not mask a part of \c 10.0.0.12;
+    - the user name and the database are matched without regard to the case of ASCII letters: the server shows a name
+      as it is stored, and a statement that names it without quotes refers to it in lower case; a name with a
+      double quote is also matched with the double quote doubled, as the server quotes identifiers;
+    - the host is matched without regard to the case of ASCII letters, every host of a multi-host list is matched,
+      and a host written together with its port (\c host:port) is masked with the port; a port on its own is not
+      masked, nor is the address that libpq shows for a host name that it resolved (only an address that is the
+      host value itself is masked);
+    - the password is matched exactly wherever it occurs, but only if it is unlikely to be text of a message
+      template: it has at least eight characters and a run of letters and digits (between spaces and punctuation)
+      that has both.  Messages are fixed, public templates, so masking a password such as \c password or \c 5432
+      would show it to anyone who compares the message with its template.  libpq and the server do not show the
+      password in their messages; it is masked where it can still occur, for example in SQL text that a message
+      repeats.
+
+    Limits:
+    - a value that is a common word also masks that word where it stands alone in a message (for example, a user
+      named \c user masks \c user), which shows that the value is that word;
+    - letters other than ASCII letters are matched exactly, and a value is masked only where it occurs as given;
+    - exceptions raised by %Qore itself, for example while it checks a connection against the sandbox, are not
+      masked by the driver.
+
     @section pgsqltrans Transaction Management
 
     When the Datasource is not in auto-commit mode, this driver automatically inserts \c "begin" statements at the start of each transaction to provide consistent transaction handling across all Qore DBI drivers; it's not necessary to do this manually.

@@ -5,6 +5,13 @@
     @tableofcontents
 
     @section pgsql35 pgsql Driver Version 3.5
+    - <b>Security</b>: the driver's exceptions no longer show the connection's user name, password, database or
+      host: the driver's own error descriptions no longer start with <tt>pgsql:user\@db/host:port</tt>, and these
+      values are masked as \c **** in the messages of libpq and of the server, which can name them (for example the
+      role of a failed login, an unknown database, a host that cannot be reached, or a schema named after the user);
+      the rest of each message, its \c SQLSTATE and a port on its own are kept.  See @ref pgsql_connection_values
+      for how the values are matched and for the limits
+      (<a href="https://github.com/qoretechnologies/qore/issues/6992">issue 6992</a>)
     - COPY payload writes and final-result waits honor cancellation and the datasource query deadline
       (see @ref pgsqlcopyguide)
     - synchronous queries can be interrupted by thread cancellation, program interruption or the

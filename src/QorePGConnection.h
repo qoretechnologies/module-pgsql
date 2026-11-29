@@ -27,6 +27,8 @@
 #include <qore/safe_dslist>
 #include <qore/QoreSandboxManager.h>
 
+#include "PgsqlRedact.h"
+
 #include <atomic>
 #include <climits>
 #include <vector>
@@ -550,8 +552,10 @@ protected:
     PgsqlPinnedSockets pinned;
     PGconn* pc;
     const AbstractQoreZoneInfo* server_tz;
-    // short server description without password for error / warning messages
-    QoreStringMaker server_desc;
+    //! the connection's values (user name, password, database, host) that are masked in messages; see redact()
+    /** the driver's own messages do not name them (qore#6992)
+    */
+    qore_pgsql_redact::secret_list_t secrets;
     bool interval_has_day, integer_datetimes;
     int numeric_support;
 
@@ -682,8 +686,24 @@ public:
     //! Returns true if the vector type is available on this connection
     DLLLOCAL bool hasVectorType() const { return vector_oid != 0; }
 
-    DLLLOCAL const char* getServerDesc() const {
-        return server_desc.c_str();
+    //! masks the connection's user name, password, database and host in a message of libpq or of the server
+    /** see PgsqlRedact.h for how the values are matched
+    */
+    DLLLOCAL void redact(std::string& text) const {
+        qore_pgsql_redact::redact(text, secrets);
+    }
+
+    //! returns a message of libpq or of the server with the connection's values masked; \a msg may be null
+    DLLLOCAL std::string redacted(const char* msg) const {
+        std::string text = msg ? msg : "";
+        redact(text);
+        return text;
+    }
+
+    //! returns the error message of the result, or of the connection if there is no result, with the connection's
+    //! values masked
+    DLLLOCAL std::string getRedactedErrorMessage(const PGresult* res) const {
+        return redacted(getErrorMessage(res));
     }
 
     //! validates a tcp-user-timeout option value and stores it in \a out
@@ -882,9 +902,11 @@ public:
     }
 
     DLLLOCAL int doError(PGresult *res, ExceptionSink *xsink) {
-        const char* err = getErrorMessage(res);
-        const char* e = (!strncmp(err, "ERROR:  ", 8) || !strncmp(err, "FATAL:  ", 8)) ? err + 8 : err;
-        QoreStringNode* desc = new QoreStringNode(e);
+        // libpq and server messages can name the connection's values (ex: the role or the database of a failed
+        // connection), which are masked; the rest of the message is kept
+        std::string err = getRedactedErrorMessage(res);
+        size_t start = (!err.compare(0, 8, "ERROR:  ") || !err.compare(0, 8, "FATAL:  ")) ? 8 : 0;
+        QoreStringNode* desc = new QoreStringNode(err.c_str() + start);
         desc->chomp();
 
         const QoreHashNode* arg = getExceptionArg(res, xsink);
@@ -928,11 +950,19 @@ public:
         return ds->activeTransaction();
     }
 
-    DLLLOCAL static QoreHashNode* getExceptionArg(const PGresult *res, ExceptionSink *xsink);
+    //! returns the exception argument for a result: its SQLSTATE and its primary message, with the connection's
+    //! values masked
+    DLLLOCAL QoreHashNode* getExceptionArg(const PGresult *res, ExceptionSink *xsink) const;
 
-    DLLLOCAL static void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink);
+    DLLLOCAL void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink) const;
 
 private:
+    //! Sets the values that are masked in messages from the datasource's values
+    DLLLOCAL void initSecrets();
+
+    //! Adds the values that libpq used for the connection (ex: the user name from the environment or the system)
+    DLLLOCAL void addConnectionSecrets();
+
     //! Sets the session's zone to the given zone
     /** @return 0 for success, -1 for error (exception raised)
     */

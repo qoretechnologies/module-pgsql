@@ -577,8 +577,8 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
 #endif
 
 static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
-    printd(5, "qore_pgsql_open() datasource %08p for DB=%s\n", ds,
-        ds->getDBName() ? ds->getDBName() : "unknown");
+    // the debug output does not name the connection's values
+    printd(5, "qore_pgsql_open() datasource %p\n", ds);
 
     // string for connection arguments
     QoreString lstr;
