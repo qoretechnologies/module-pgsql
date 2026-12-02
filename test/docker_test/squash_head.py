@@ -31,7 +31,8 @@ def merged_tip(read, repo, head, tree):
 def squash_head(head, tree):
     # Existing commit/parent evidence remains usable even if GitHub is unavailable.
     env = os.environ
-    if (env.get("CI_COMMIT_BRANCH") != "develop" or env.get("CI_PIPELINE_SOURCE") != "push"
+    source = env.get("MODULE_PARENT_SOURCE", env.get("CI_PIPELINE_SOURCE"))
+    if (env.get("CI_COMMIT_BRANCH") != "develop" or source != "push"
             or env.get("CI_COMMIT_SHA") != head or env.get("QORE_CI_FORCE_FULL") == "1"
             or not SHA.fullmatch(head) or not SHA.fullmatch(tree)):
         return None
