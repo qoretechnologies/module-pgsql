@@ -88,6 +88,7 @@ class TreeTestedTest(unittest.TestCase):
         self.head = self.git("rev-parse", "HEAD")
         self.tree = self.git("rev-parse", "HEAD^{tree}")
         self.env = dict(os.environ)
+        self.env.pop("MODULE_PARENT_SOURCE", None)
         self.env.pop("BASH_ENV", None)
         for key in list(self.env):
             if key.startswith(("CI_", "QORE_TREE_TESTED_", "QORE_CI_")):
@@ -214,6 +215,14 @@ class TreeTestedTest(unittest.TestCase):
         self.responses[self.head].insert(0, dict(id=200, project_id=83, sha=self.head, status="success"))
         report, _ = self.run_check()
         self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+
+    def test_child_pipeline_uses_parent_source(self):
+        self.success()
+        report, _ = self.run_check(CI_PIPELINE_SOURCE="parent_pipeline", MODULE_PARENT_SOURCE="push")
+        self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+        report, requests = self.run_check(CI_PIPELINE_SOURCE="parent_pipeline", MODULE_PARENT_SOURCE="schedule")
+        self.assert_full(report)
+        self.assertFalse(requests)
 
     def test_ineligible_pipelines_and_force_override(self):
         self.success()
