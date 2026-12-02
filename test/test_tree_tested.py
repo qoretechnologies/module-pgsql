@@ -88,6 +88,7 @@ class TreeTestedTest(unittest.TestCase):
         self.head = self.git("rev-parse", "HEAD")
         self.tree = self.git("rev-parse", "HEAD^{tree}")
         self.env = dict(os.environ)
+        self.env.pop("MODULE_PARENT_SOURCE", None)
         self.env.pop("BASH_ENV", None)
         for key in list(self.env):
             if key.startswith(("CI_", "QORE_TREE_TESTED_", "QORE_CI_")):
@@ -149,6 +150,32 @@ class TreeTestedTest(unittest.TestCase):
         self.env["CI_COMMIT_SHA"] = self.head
         return parent
 
+
+    def test_serialized_child_evidence(self):
+        self.success()
+        self.job_responses[101] = self.job_responses[100]
+        self.job_responses[100] = [dict(name="github-pending", status="success")]
+        child = dict(id=101, project_id=83, sha=self.head, status="success", source="parent_pipeline")
+
+        def respond(path, headers):
+            if urlsplit(path).path.endswith("/100/bridges"):
+                return 200, [dict(name="module-tests", status="success", downstream_pipeline=child)]
+            return self.respond(path, headers)
+
+        report, _ = self.run_check(respond)
+        self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+        for key, value in (("project_id", 84), ("sha", "0" * 40), ("source", "push"),
+                           ("status", "failed"), ("id", 100)):
+            with self.subTest(key=key):
+                original = child[key]
+                child[key] = value
+                report, _ = self.run_check(respond)
+                self.assert_full(report)
+                child[key] = original
+        self.job_responses[101] = []
+        report, _ = self.run_check(respond)
+        self.assert_full(report)
+
     def test_same_commit_success(self):
         self.success()
         report, requests = self.run_check()
@@ -188,6 +215,14 @@ class TreeTestedTest(unittest.TestCase):
         self.responses[self.head].insert(0, dict(id=200, project_id=83, sha=self.head, status="success"))
         report, _ = self.run_check()
         self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+
+    def test_child_pipeline_uses_parent_source(self):
+        self.success()
+        report, _ = self.run_check(CI_PIPELINE_SOURCE="parent_pipeline", MODULE_PARENT_SOURCE="push")
+        self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+        report, requests = self.run_check(CI_PIPELINE_SOURCE="parent_pipeline", MODULE_PARENT_SOURCE="schedule")
+        self.assert_full(report)
+        self.assertFalse(requests)
 
     def test_ineligible_pipelines_and_force_override(self):
         self.success()

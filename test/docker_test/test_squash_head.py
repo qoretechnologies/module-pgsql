@@ -51,6 +51,11 @@ class SquashHeadTest(unittest.TestCase):
             with self.subTest(key=key), patch.dict(obj, {key: value}):
                 self.assertIsNone(self.check())
 
+    def test_child_of_develop_push_can_reuse_the_squashed_tip(self):
+        for parent, expected in (("push", self.tip), ("schedule", None), ("pipeline", None)):
+            with self.subTest(parent=parent):
+                self.assertEqual(expected, self.check(CI_PIPELINE_SOURCE="parent_pipeline", MODULE_PARENT_SOURCE=parent))
+
     def test_ineligible_runs_and_checkout_mismatch(self):
         for change in (dict(CI_COMMIT_BRANCH="feature"), dict(CI_PIPELINE_SOURCE="schedule"),
                        dict(CI_COMMIT_SHA=self.tip), dict(QORE_CI_FORCE_FULL="1"),

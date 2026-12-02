@@ -57,12 +57,42 @@ def git(*args):
 
 def eligible(env):
     return (env.get("CI_COMMIT_BRANCH") == "develop"
-            and env.get("CI_PIPELINE_SOURCE") == "push"
+            and env.get("MODULE_PARENT_SOURCE", env.get("CI_PIPELINE_SOURCE")) == "push"
             and env.get("QORE_CI_FORCE_FULL") != "1")
 
 
 def positive_id(value):
     return type(value) is int and value > 0
+
+
+def test_jobs(project, pipeline_id, commit, api):
+    """Read the platform jobs of a flat pipeline or its mirrored test child."""
+    path = f"/projects/{project}/pipelines"
+    query = "jobs?per_page=100&include_retried=false"
+    jobs = api.read(f"{path}/{pipeline_id}/{query}")
+    if not isinstance(jobs, list):
+        raise EvidenceUnavailable("job response is not a list")
+    names = {job["name"] for job in jobs if isinstance(job, dict)
+             and isinstance(job.get("name"), str)}
+    if names & REQUIRED_JOBS or "github-pending" not in names:
+        return jobs
+    bridges = api.read(f"{path}/{pipeline_id}/bridges?per_page=100")
+    if not isinstance(bridges, list):
+        raise EvidenceUnavailable("bridge response is not a list")
+    children = [bridge.get("downstream_pipeline") for bridge in bridges
+                if isinstance(bridge, dict) and bridge.get("name") == "module-tests"
+                and bridge.get("status") == "success"]
+    if len(children) != 1 or not isinstance(children[0], dict):
+        return []
+    child = children[0]
+    if (not positive_id(child.get("id")) or child["id"] == pipeline_id
+            or child.get("project_id") != project or child.get("sha") != commit
+            or child.get("status") != "success" or child.get("source") != "parent_pipeline"):
+        return []
+    jobs = api.read(f"{path}/{child['id']}/{query}")
+    if not isinstance(jobs, list):
+        raise EvidenceUnavailable("child job response is not a list")
+    return jobs
 
 
 def find_evidence(env, api):
@@ -103,10 +133,7 @@ def find_evidence(env, api):
                     or pipeline.get("sha") != commit
                     or pipeline.get("status") != "success"):
                 continue
-            jobs = api.read(f"/projects/{project}/pipelines/{pipeline_id}/jobs"
-                            "?per_page=100&include_retried=false")
-            if not isinstance(jobs, list):
-                raise EvidenceUnavailable("job response is not a list")
+            jobs = test_jobs(project, pipeline_id, commit, api)
             # A successful pipeline with only a lint/manual/subset job does not
             # establish that both platform suites passed. Retried jobs are omitted.
             platform_jobs = [job for job in jobs if isinstance(job, dict)
