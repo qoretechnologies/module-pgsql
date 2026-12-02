@@ -1,0 +1,55 @@
+stages:
+  - test
+
+default:
+  interruptible: true
+  tags:
+    - k8s
+  services:
+    - name: pgvector/pgvector:pg18
+      alias: pgsql
+  before_script:
+    - . test/docker_test/tree-tested-skip.sh
+
+variables:
+  REPO_NAME: module-pgsql
+  POSTGRES_PASSWORD: qore
+  POSTGRES_PASSWORD_MAP: pgsql=qore
+  TZ: 'Europe/Prague'
+  PGTZ: 'Europe/Prague'
+
+# Reuse successful tests only for a push to develop with an identical Git tree.
+# Missing/incomplete API evidence retains both full platform jobs.
+tree-already-tested:
+  stage: .pre
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  services: []
+  before_script: []
+  variables:
+    GIT_DEPTH: "3"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop" && $MODULE_PARENT_SOURCE == "push" && $QORE_CI_FORCE_FULL != "1"'
+  script:
+    - python3 -B -W error test/docker_test/test_squash_head.py
+    - python3 test/docker_test/tree-already-tested.py
+  artifacts:
+    reports:
+      dotenv: tree-tested.env
+
+test-ubuntu:
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  script:
+    - test/docker_test/test-ubuntu.sh
+
+test-alpine:
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop-alpine
+  script:
+    - test/docker_test/test-alpine.sh

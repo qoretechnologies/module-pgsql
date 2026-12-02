@@ -149,6 +149,32 @@ class TreeTestedTest(unittest.TestCase):
         self.env["CI_COMMIT_SHA"] = self.head
         return parent
 
+
+    def test_serialized_child_evidence(self):
+        self.success()
+        self.job_responses[101] = self.job_responses[100]
+        self.job_responses[100] = [dict(name="github-pending", status="success")]
+        child = dict(id=101, project_id=83, sha=self.head, status="success", source="parent_pipeline")
+
+        def respond(path, headers):
+            if urlsplit(path).path.endswith("/100/bridges"):
+                return 200, [dict(name="module-tests", status="success", downstream_pipeline=child)]
+            return self.respond(path, headers)
+
+        report, _ = self.run_check(respond)
+        self.assertEqual("100", report["QORE_TREE_TESTED_IN"])
+        for key, value in (("project_id", 84), ("sha", "0" * 40), ("source", "push"),
+                           ("status", "failed"), ("id", 100)):
+            with self.subTest(key=key):
+                original = child[key]
+                child[key] = value
+                report, _ = self.run_check(respond)
+                self.assert_full(report)
+                child[key] = original
+        self.job_responses[101] = []
+        report, _ = self.run_check(respond)
+        self.assert_full(report)
+
     def test_same_commit_success(self):
         self.success()
         report, requests = self.run_check()

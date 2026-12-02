@@ -4,7 +4,7 @@
 # Source before building or testing. Adapted from qore commit
 # 22a9b5c721. Returning runs the full job; exiting skips its already-tested work.
 
-if [ "${CI_COMMIT_BRANCH:-}" != develop ] || [ "${CI_PIPELINE_SOURCE:-}" != push ] \
+if [ "${CI_COMMIT_BRANCH:-}" != develop ] || [ "${MODULE_PARENT_SOURCE:-${CI_PIPELINE_SOURCE:-}}" != push ] \
         || [ "${QORE_CI_FORCE_FULL:-}" = 1 ] || [ "${QORE_TREE_TESTED_CHECKED:-}" != 1 ]; then
     return 0
 fi
