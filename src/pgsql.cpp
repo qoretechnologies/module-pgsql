@@ -75,6 +75,12 @@ extern "C" DLLEXPORT void pgsql_qore_module_desc(QoreModuleInfo& mod_info) {
 }
 
 static int pgsql_caps = DBI_CAP_TRANSACTION_MANAGEMENT
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+   // the driver declares the options that choose the connection target: none of its options does, so the setters of
+   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // (qore#8346)
+   | DBI_CAP_DESTINATION_OPTIONS
+#endif
    | DBI_CAP_CHARSET_SUPPORT
    | DBI_CAP_STORED_PROCEDURES
    | DBI_CAP_LOB_SUPPORT
@@ -849,25 +855,35 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     methods.add(QDBI_METHOD_OPT_SET, pgsql_opt_set);
     methods.add(QDBI_METHOD_OPT_GET, pgsql_opt_get);
 
-    methods.registerOption(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
-    methods.registerOption(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
-    methods.registerOption(DBI_OPT_NUMBER_NUMERIC, "when set, numeric/decimal values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
-    methods.registerOption(DBI_OPT_TIMEZONE, "the time zone of the connection: date/time values are written and read in this zone, and it is set as the session's time zone (SET TIME ZONE) on every connection and reconnection, so server-side date/time functions use it too; the value is an IANA region name (ex: \"Europe/Prague\") or a UTC offset east of UTC in whole minutes (ex: \"+01:00\" or \"-05:30\"); if not set, the session keeps the server's time zone and the server's time zone is assumed to be the same as the client's", stringTypeInfo);
+    // the options choose nothing (no connection target, no credential): with a Qore library that has destination
+    // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
+    // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
+    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+        methods.registerOption(name, desc, type, 0);
+#else
+        methods.registerOption(name, desc, type);
+#endif
+    };
+    register_plain_option(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
+    register_plain_option(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
+    register_plain_option(DBI_OPT_NUMBER_NUMERIC, "when set, numeric/decimal values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
+    register_plain_option(DBI_OPT_TIMEZONE, "the time zone of the connection: date/time values are written and read in this zone, and it is set as the session's time zone (SET TIME ZONE) on every connection and reconnection, so server-side date/time functions use it too; the value is an IANA region name (ex: \"Europe/Prague\") or a UTC offset east of UTC in whole minutes (ex: \"+01:00\" or \"-05:30\"); if not set, the session keeps the server's time zone and the server's time zone is assumed to be the same as the client's", stringTypeInfo);
 
     // libpq connection options, applied to the connection at connect time; TCP keepalives are enabled
     // by default with an aggressive idle time so PostgreSQL promptly reaps backends orphaned by an
     // unclean client exit (otherwise idle orphans persist until the OS keepalive default, often 2
     // hours, and can exhaust max_connections)
-    methods.registerOption(PGSQL_OPT_KEEPALIVES, "controls whether client-side TCP keepalives are used on the connection (default: True); disabling this turns off all keepalive settings below", boolTypeInfo);
-    methods.registerOption(PGSQL_OPT_KEEPALIVES_IDLE, "seconds of idle time before the first TCP keepalive probe is sent (libpq keepalives_idle; default: 60); ignored when 'keepalives' is False", bigIntTypeInfo);
-    methods.registerOption(PGSQL_OPT_KEEPALIVES_INTERVAL, "seconds between TCP keepalive probes after the first (libpq keepalives_interval; default: 10); ignored when 'keepalives' is False", bigIntTypeInfo);
-    methods.registerOption(PGSQL_OPT_KEEPALIVES_COUNT, "number of unacknowledged TCP keepalive probes before the connection is considered dead (libpq keepalives_count; default: 3); ignored when 'keepalives' is False", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_KEEPALIVES, "controls whether client-side TCP keepalives are used on the connection (default: True); disabling this turns off all keepalive settings below", boolTypeInfo);
+    register_plain_option(PGSQL_OPT_KEEPALIVES_IDLE, "seconds of idle time before the first TCP keepalive probe is sent (libpq keepalives_idle; default: 60); ignored when 'keepalives' is False", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_KEEPALIVES_INTERVAL, "seconds between TCP keepalive probes after the first (libpq keepalives_interval; default: 10); ignored when 'keepalives' is False", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_KEEPALIVES_COUNT, "number of unacknowledged TCP keepalive probes before the connection is considered dead (libpq keepalives_count; default: 3); ignored when 'keepalives' is False", bigIntTypeInfo);
 #ifdef _QORE_HAS_CANCELLABLE_POLL
-    methods.registerOption(PGSQL_OPT_QUERY_TIMEOUT, "maximum milliseconds to wait for a synchronous query; 0 disables the deadline", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_QUERY_TIMEOUT, "maximum milliseconds to wait for a synchronous query; 0 disables the deadline", bigIntTypeInfo);
 #endif
-    methods.registerOption(PGSQL_OPT_CONNECT_TIMEOUT, "maximum time in seconds for each connection endpoint; a timed-out host is skipped and the remaining hosts are tried (libpq connect_timeout); 0 (the default) means no client-side limit", bigIntTypeInfo);
-    methods.registerOption(PGSQL_OPT_TCP_USER_TIMEOUT, "maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq tcp_user_timeout, TCP_USER_TIMEOUT socket option; default: 30000); bounds how long a query in flight blocks when the server's host disappears without closing the connection, which keepalives do not cover; 0 means use the operating system default; requires libpq 12 or later (the default is not applied with an older client library)", bigIntTypeInfo);
-    methods.registerOption(PGSQL_OPT_APPLICATION_NAME, "an application name reported to the server and shown in pg_stat_activity.application_name (libpq application_name); useful for identifying which client/pool owns each backend connection; unset by default (the libpq default applies)", stringTypeInfo);
+    register_plain_option(PGSQL_OPT_CONNECT_TIMEOUT, "maximum time in seconds for each connection endpoint; a timed-out host is skipped and the remaining hosts are tried (libpq connect_timeout); 0 (the default) means no client-side limit", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_TCP_USER_TIMEOUT, "maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq tcp_user_timeout, TCP_USER_TIMEOUT socket option; default: 30000); bounds how long a query in flight blocks when the server's host disappears without closing the connection, which keepalives do not cover; 0 means use the operating system default; requires libpq 12 or later (the default is not applied with an older client library)", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_APPLICATION_NAME, "an application name reported to the server and shown in pg_stat_activity.application_name (libpq application_name); useful for identifying which client/pool owns each backend connection; unset by default (the libpq default applies)", stringTypeInfo);
 
     DBID_PGSQL = DBI.registerDriver("pgsql", methods, pgsql_caps);
 }
