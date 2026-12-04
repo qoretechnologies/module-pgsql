@@ -13,14 +13,12 @@ class PgsqlQueryCancelTest inherits QUnit::Test {
         *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
         const Worker = "
 %modern
-sub queryMissingColumn(string connstr) {
-    Datasource ds(connstr);
+sub queryMissingColumn(Datasource ds) {
     ds.setAutoCommit(True);
     ds.selectRow('SELECT pgsql_diagnostic_missing_column');
 }
 
-sub runQuery(string connstr, string sql, Queue started, Queue done) {
-    Datasource ds(connstr);
+sub runQuery(Datasource ds, string sql, Queue started, Queue done) {
     ds.setAutoCommit(True);
     ds.exec('SET statement_timeout = 5000');
     started.push((ds, ds.selectRow('SELECT pg_backend_pid() AS pid').pid));
@@ -50,6 +48,10 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
         set_return_value(main());
     }
 
+    #! returns the Program of the worker, governed by a sandbox if \a sandbox is True
+    /** The test creates the datasources and lends them to the worker: the sandbox's default raw datasource policy
+        refuses a datasource that its code created itself (qore#8320, qore#8455)
+    */
     Program workerProgram(bool sandbox) {
         Program p(PO_NO_CHILD_PO_RESTRICTIONS);
         SandboxManager sm();
@@ -66,7 +68,7 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
     serverError(bool sandbox) {
         Program p = workerProgram(sandbox);
         try {
-            p.callFunction("queryMissingColumn", connstr);
+            p.callFunction("queryMissingColumn", new Datasource(connstr));
         } catch (hash<ExceptionInfo> ex) {
             assertEq("DBI:PGSQL:ERROR", ex.err);
             assertEq("42703", ex.arg.alterr);
@@ -89,7 +91,7 @@ sub runQuery(string connstr, string sql, Queue started, Queue done) {
         Queue done();
         string sql = lock_wait ? sprintf("SELECT 1 FROM pg_advisory_lock(7923, %d)", key)
             : "SELECT 1 FROM pg_sleep(4)";
-        int tid = background p.callFunction("runQuery", connstr, sql, started, done);
+        int tid = background p.callFunction("runQuery", new Datasource(connstr), sql, started, done);
         list<auto> info = started.get(10s);
         Datasource ds = info[0];
         int pid = info[1];

@@ -161,16 +161,18 @@ class PgsqlConnectCancelTest inherits Test {
         # checked against a network or filesystem policy (qore#5747)
         sm.setNetworkDefaultPolicy(True);
         sm.setFilesystemDefaultPolicy(True);
+        # the test creates the datasource and lends it to the sandboxed code, which only opens it: the sandbox's
+        # default raw datasource policy refuses a datasource that its code created itself (qore#8320, qore#8455)
+        Datasource ds({"type": "pgsql", "user": "nobody", "pass": "nothing", "db": "nothing", "host": "127.0.0.1",
+            "port": srv.port, "options": {"connect-timeout": 60}});
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
-        p.parse(sprintf("%%requires pgsql\nsub run() { Datasource ds({\"type\": \"pgsql\", \"user\": \"nobody\", "
-            "\"pass\": \"nothing\", \"db\": \"nothing\", \"host\": \"127.0.0.1\", \"port\": %d, \"options\": "
-            "{\"connect-timeout\": 60}}); ds.open(); }", srv.port), "pgsql-connect-interrupt");
+        p.parse("%requires pgsql\nsub run(Datasource ds) { ds.open(); }", "pgsql-connect-interrupt");
         Queue done();
         background sub () {
             hash<auto> rv;
             try {
-                p.callFunction("run");
+                p.callFunction("run", ds);
                 rv.err = "NONE";
             } catch (hash<ExceptionInfo> ex) {
                 rv.err = ex.err;
