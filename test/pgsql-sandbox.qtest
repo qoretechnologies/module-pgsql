@@ -32,6 +32,10 @@
     UNIX socket) with credentials that no server accepts; run the test only where a server there, if any, is a
     disposable one, as the failed logins reach that server's log and any lockout policy.
 
+    The sandboxes of the destination checks allow raw datasources (qore#8320), so that the code that they govern may
+    choose the connection target and the destination check is reached; a sandbox that does not allow them refuses the
+    open before the destination is checked (qore#8455).
+
     Needs a Qore with the DBI sandbox check (DBI_CAP_LOCAL_ONLY); the test skips otherwise.
 */
 class PgsqlSandboxTest inherits QUnit::Test {
@@ -78,6 +82,7 @@ class PgsqlSandboxTest inherits QUnit::Test {
         addTestCase("a socket that is a link to another name is connected to through the link", \testPinnedSocketLeafLink());
         addTestCase("a socket replaced by a link after the check is not used", \testPinnedSocketLeafSwap());
         addTestCase("a pinned socket leaves no private directory", \testPinnedSocketCleanup());
+        addTestCase("a sandbox refuses raw datasources by default", \testRawDefault());
         set_return_value(main());
     }
 
@@ -123,10 +128,20 @@ class PgsqlSandboxTest inherits QUnit::Test {
         }
     }
 
-    #! returns a Program governed by the sandbox with functions that connect and query
+    #! lets the code that the sandbox governs choose the target of a datasource (qore#8320), so that the
+    #! destination check is reached; changes no other policy of the sandbox
+    static SandboxManager allowRaw(SandboxManager sm) {
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        return sm;
+    }
+
+    #! returns a Program governed by the sandbox, which allows raw datasources, with functions that connect and
+    #! query
     static Program sandboxed(SandboxManager sm) {
         Program p(PO_NEW_STYLE);
-        p.setSandboxManager(sm);
+        p.setSandboxManager(allowRaw(sm));
         p.parse("
 auto sub query(hash<auto> c) {
     Datasource ds(c);
@@ -530,9 +545,45 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
         f.close();
         SandboxManager sm = socketSandbox(probe.path, ());
         string err = sandboxed(sm).callFunction("connect_error", dummy({"host": probe.path, "port": 6000}));
+        # a refusal by the sandbox is a failure of the fixture, not a module without pinned sockets (qore#8455)
+        if (err =~ /-ACCESS-DENIED/) {
+            throw "FIXTURE-ERROR", "the probe of pinned sockets was refused by the sandbox: " + err;
+        }
         if (err !~ /is not a UNIX socket/) {
             testSkip("this module does not connect through pinned sockets: " + err);
         }
+    }
+
+    #! a sandbox that does not allow raw datasources refuses the open of a datasource that its code created, before
+    #! the destination is checked (qore#8320)
+    testRawDefault() {
+%ifndef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        testSkip("this Qore has no raw datasource policy");
+%endif
+        # the destination is allowed: only the raw datasource policy refuses it
+        Socket server();
+        server.bind("127.0.0.1:0", True);
+        server.listen();
+        on_exit server.close();
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(denyTestNet());
+        p.parse("hash<auto> sub open(hash<auto> c) {
+    hash<auto> rv;
+    Datasource ds(c);
+    rv.created = True;
+    try {
+        ds.open();
+        rv.err = \"NONE\";
+    } catch (hash<ExceptionInfo> ex) {
+        rv.err = ex.err;
+    }
+    return rv;
+}", "pgsql-sandbox-raw");
+        hash<auto> rv = p.callFunction("open", dummy({"host": "127.0.0.1", "port": server.getSocketInfo().port}));
+        assertTrue(rv.created, "the datasource is created");
+        assertEq("DATASOURCE-ACCESS-DENIED", rv.err, "the open is refused");
+        # a pending connection makes a listening socket readable
+        assertFalse(server.isDataAvailable(0), "the driver did not connect");
     }
 
     #! returns the private directories of pinned sockets in the temporary directory
