@@ -113,6 +113,34 @@ class PgsqlConnectCancelTest inherits Test {
         assertLt(MaxCancelUs, rv.end - start);
     }
 
+    #! the longest the test waits for the fixture or the worker; a guard against a hang, never an expected time
+    const FixtureTimeout = 10s;
+
+    #! waits until the silent server has accepted the worker's connection; fails with the worker's result if it
+    #! does not (the driver did not contact the fixture), instead of waiting forever
+    /** @return True if the connection was accepted, False if the case failed
+    */
+    private bool waitAccepted(hash<auto> srv, Queue done) {
+        try {
+            srv.accepted.get(FixtureTimeout);
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "QUEUE-TIMEOUT") {
+                rethrow;
+            }
+        }
+        *hash<auto> rv;
+        try {
+            rv = done.get(FixtureTimeout);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "QUEUE-TIMEOUT") {
+                rethrow;
+            }
+        }
+        fail(sprintf("driver did not contact the fixture: %y", rv));
+        return False;
+    }
+
     cancelBlockedConnect() {
         hash<auto> srv = startSilentServer();
         on_exit stopSilentServer(srv);
@@ -131,12 +159,14 @@ class PgsqlConnectCancelTest inherits Test {
             rv.end = clock_get_monotonic_us();
             done.push(rv);
         }();
-        started.get();
+        started.get(FixtureTimeout);
         # the connection is blocked once the server has accepted it
-        srv.accepted.get();
+        if (!waitAccepted(srv, done)) {
+            return;
+        }
         int start = clock_get_monotonic_us();
         cancel_thread(tid, "pgsql connect test");
-        hash<auto> rv = done.get();
+        hash<auto> rv = done.get(FixtureTimeout);
         assertEq("THREAD-CANCELLED", rv.err, "the connection attempt was cancelled");
         assertLt(MaxCancelUs, rv.end - start, "the cancellation ends the connection attempt at once");
     }
@@ -180,10 +210,12 @@ class PgsqlConnectCancelTest inherits Test {
             rv.end = clock_get_monotonic_us();
             done.push(rv);
         }();
-        srv.accepted.get();
+        if (!waitAccepted(srv, done)) {
+            return;
+        }
         int start = clock_get_monotonic_us();
         sm.requestInterrupt();
-        hash<auto> rv = done.get();
+        hash<auto> rv = done.get(FixtureTimeout);
         assertEq("PROGRAM-INTERRUPTED", rv.err, "the connection attempt was interrupted");
         assertLt(MaxCancelUs, rv.end - start);
     }
