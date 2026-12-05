@@ -42,8 +42,7 @@ class PgsqlCancelCallbackTest inherits QUnit::Test {
 %require-types
 %strict-args
 
-sub runStatement(Queue q, string connstr, int key, string sql) {
-    Datasource ds(connstr);
+sub runStatement(Queue q, Datasource ds, int key, string sql) {
     ds.setAutoCommit(True);
     ds.exec('SELECT count(*) FROM (SELECT pg_advisory_lock(%v)) l', key);
     q.push('locked');
@@ -86,7 +85,9 @@ sub runStatement(Queue q, string connstr, int key, string sql) {
             test.exec("SELECT count(*) FROM (SELECT pg_advisory_unlock_all()) l");
         }
 
-        background p.callFunction("runStatement", resultQueue, connstr, key, sprintf(sql, key));
+        # the test creates the datasource and lends it to the sandboxed code: the sandbox's default raw datasource
+        # policy refuses a datasource that its code created itself (qore#8320, qore#8455)
+        background p.callFunction("runStatement", resultQueue, new Datasource(connstr), key, sprintf(sql, key));
         assertEq("locked", resultQueue.get(ResultTimeout), "the sandboxed connection holds the lock");
         # returns when the statement under test has released the lock: it is executing on the server
         test.exec("SELECT count(*) FROM (SELECT pg_advisory_lock(%v)) l", key);
