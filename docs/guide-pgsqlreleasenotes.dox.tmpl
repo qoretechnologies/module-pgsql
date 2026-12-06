@@ -5,6 +5,10 @@
     @tableofcontents
 
     @section pgsql35 pgsql Driver Version 3.5
+    - the driver registers its options with DBI option flags and declares none of them sensitive, so the values of
+      its options, such as \c "application-name", \c "timezone" and the keepalive options, are shown in the masked
+      forms of a datasource that identify a connection instead of \c **** (see @ref pgsql_option_masking)
+      (<a href="https://github.com/qoretechnologies/module-pgsql/issues/89">issue 89</a>)
     - the driver declares that none of its options chooses the connection target, so code in a sandbox that only
       sets an option of a datasource that other code configured does not choose the connection (see @ref pgsqlsandbox)
       (<a href="https://github.com/qoretechnologies/qore/issues/8346">issue 8346</a>)
