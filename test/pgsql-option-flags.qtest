@@ -16,8 +16,9 @@
     db:// connection) only if the loaded driver registers the option with option flags and does not declare it
     sensitive; an option registered without option flags counts as undeclared and is always masked.  None of the
     driver's options can hold a credential or a connection string, so each is registered with option flags and none
-    is sensitive; the library still masks the value of an option whose name names a credential (\c "connect-timeout"
-    has \c "conn"), and a value that a datasource string cannot show.
+    is sensitive.  The library still masks a value that a datasource string cannot show, and the value of an option
+    whose name it reads as naming a credential, whatever the driver declares; that name rule depends on the version of
+    the library (see NameRuleOptions).
 
     The checks of the masked forms need no database; the check of a db:// connection opened on a real server needs
     QORE_DB_CONNSTR_PGSQL and skips without it.  The test skips on a Qore without DBI sensitive options.
@@ -27,25 +28,38 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         #! the driver
         const Driver = "pgsql";
 
-        #! the options of the driver: name -> True if the library shows the value
-        /** No option is sensitive; the value of an option is shown unless its name names a credential (see
-            datasource_mask_options in the Qore reference)
+        #! the options of the driver: none is sensitive, and the library shows the value of each
+        /** except possibly the options of NameRuleOptions
         */
-        const Options = {
-            "optimal-numbers": True,
-            "string-numbers": True,
-            "numeric-numbers": True,
-            "timezone": True,
-            "keepalives": True,
-            "keepalives-idle": True,
-            "keepalives-interval": True,
-            "keepalives-count": True,
-            "query-timeout": True,
-            "tcp-user-timeout": True,
-            "application-name": True,
-            # the name has "conn": the library masks the value whatever the driver declares
-            "connect-timeout": False,
-        };
+        const Options = (
+            "optimal-numbers",
+            "string-numbers",
+            "numeric-numbers",
+            "timezone",
+            "keepalives",
+            "keepalives-idle",
+            "keepalives-interval",
+            "keepalives-count",
+            "query-timeout",
+            "tcp-user-timeout",
+            "application-name",
+            "connect-timeout",
+        );
+
+        #! the options whose values the name rule of the library masks in some versions of the library
+        /** The name rule masks the value of an option whose name it reads as naming a credential, whatever the driver
+            declares.  Before qore#8811 it matched "conn" anywhere in a name, so it masks "connect-timeout"; with
+            qore#8811 it matches "conn" only as the last word of a name or in the name of a connection string, so it
+            shows the value.  The test therefore takes whether the value of such an option is shown from the running
+            library (the "showable" key of dbi_get_driver_options()), and checks that every masked form agrees with
+            it; the driver's own declaration (not sensitive) is checked as for the other options.  A library that does
+            not show the value must mask it by the name rule alone: the name must match the rule before qore#8811
+            (NameRuleBefore8811).
+        */
+        const NameRuleOptions = ("connect-timeout",);
+
+        #! the name rule of the library before qore#8811
+        const NameRuleBefore8811 = "(pass|pwd|secret|token|key|cred|conn|url|dsn|auth)";
 
         #! an option that the driver registers only if the Qore library has cancellable polls
         const OptionalOptions = ("query-timeout",);
@@ -61,7 +75,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "keepalives=1,keepalives-idle=30,keepalives-interval=5,keepalives-count=4,tcp-user-timeout=15000,"
             "optimal-numbers=1,connect-timeout=7}";
 
-        #! the shown values of the options of Example
+        #! the values of the options of Example that every version of the library shows
         const ExampleShown = {
             "application-name": "orders-svc",
             "timezone": "+01:00",
@@ -72,6 +86,9 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "tcp-user-timeout": "15000",
             "optimal-numbers": "1",
         };
+
+        #! the value of connect-timeout in Example
+        const ExampleConnectTimeout = "7";
     }
 
     constructor() : QUnit::Test("PgsqlOptionFlagsTest", "1.0", \ARGV) {
@@ -90,31 +107,53 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
     }
 
 %ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
+    #! returns True if the library shows the value of the option
+    /** True for every option, except an option of NameRuleOptions, for which the running library decides (qore#8811)
+    */
+    static bool shown(string opt) {
+        return inlist(opt, NameRuleOptions) ? dbi_get_driver_options(Driver){opt}.showable : True;
+    }
+
+    #! returns the value that the masked forms give for an option value that a datasource string can show
+    static string expected(string opt, string val) {
+        return shown(opt) ? val : Mask;
+    }
+
+    #! returns the options of Example as the masked forms give them
+    static hash<auto> exampleExpected() {
+        return ExampleShown + {"connect-timeout": expected("connect-timeout", ExampleConnectTimeout)};
+    }
+
     testDeclared() {
         hash<auto> opts = dbi_get_driver_options(Driver);
         # the driver has no option that this test does not know, so a new option needs a decision here
         foreach string opt in (keys opts) {
-            assertTrue(Options.hasKey(opt), sprintf("%y is a known option", opt));
+            assertTrue(inlist(opt, Options), sprintf("%y is a known option", opt));
         }
-        foreach hash<auto> i in (Options.pairIterator()) {
-            if (!opts{i.key}) {
-                assertTrue(inlist(i.key, OptionalOptions), sprintf("%y is registered", i.key));
+        foreach string opt in (Options) {
+            if (!opts{opt}) {
+                assertTrue(inlist(opt, OptionalOptions), sprintf("%y is registered", opt));
                 continue;
             }
-            assertEq(False, opts{i.key}.sensitive, sprintf("%y is not sensitive", i.key));
-            # "showable" is True only for an option registered with option flags whose value can be shown
-            assertEq(i.value, opts{i.key}.showable, sprintf("%y showable", i.key));
+            assertEq(False, opts{opt}.sensitive, sprintf("%y is not sensitive", opt));
+            if (inlist(opt, NameRuleOptions)) {
+                # shown, or masked by the name rule before qore#8811 alone
+                assertTrue(opts{opt}.showable || regex(opt, NameRuleBefore8811, RE_Caseless),
+                    sprintf("%y is shown or masked by the name rule", opt));
+            } else {
+                # "showable" is True only for an option registered with option flags whose value can be shown
+                assertTrue(opts{opt}.showable, sprintf("%y is registered with option flags and shown", opt));
+            }
+            # the masked forms agree with the "showable" key of the library
+            assertEq(opts{opt}.showable ? "1" : Mask, mask_datasource_options(Driver, {opt: 1}){opt},
+                sprintf("%y is masked as the showable key says", opt));
         }
-        # the name rule of the library alone masks "connect-timeout": it is registered with option flags, not sensitive
-        assertEq(False, opts."connect-timeout".sensitive);
-        assertEq(False, opts."connect-timeout".showable);
     }
 
     testMaskedString() {
         string str = mask_datasource(Example, ShowOpts);
         string expected = "pgsql:" + Mask + "/" + Mask + "@orders%dbhost:5432{"
-            + (foldl $1 + "," + $2, (map $1.key + "=" + $1.value, ExampleShown.pairIterator()))
-            + ",connect-timeout=" + Mask + "}";
+            + (foldl $1 + "," + $2, (map $1.key + "=" + $1.value, exampleExpected().pairIterator())) + "}";
         assertEq(expected, str);
         assertFalse(str =~ /scott|tiger/, "no credential in the masked string");
 
@@ -129,11 +168,11 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         assertEq(Mask, h.user);
         assertFalse(h.hasKey("pass"), "no password");
         assertEq("orders", h.db);
-        assertEq(ExampleShown + {"connect-timeout": Mask}, h.options);
+        assertEq(exampleExpected(), h.options);
 
         # the hash form of a datasource hash
         h = mask_datasource_hash(parse_datasource(Example), ShowOpts);
-        assertEq(ExampleShown + {"connect-timeout": Mask}, h.options);
+        assertEq(exampleExpected(), h.options);
         assertFalse(h.hasKey("pass"), "no password");
     }
 
@@ -155,11 +194,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         }
         hash<auto> masked = mask_datasource_options(Driver, opts);
         foreach hash<auto> i in (opts.pairIterator()) {
-            if (Options{i.key}) {
-                assertEq(i.value.toString(), masked{i.key}, sprintf("%y is shown", i.key));
-            } else {
-                assertEq(Mask, masked{i.key}, sprintf("%y is masked", i.key));
-            }
+            assertEq(expected(i.key, i.value.toString()), masked{i.key}, sprintf("%y as expected", i.key));
         }
     }
 
@@ -200,10 +235,9 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         string url = conn.getInfo().url;
         assertEq("db://" + mask_datasource(Example, ShowOpts), url);
         assertFalse(url =~ /scott|tiger/, "no credential in the safe URL");
-        foreach hash<auto> i in (ExampleShown.pairIterator()) {
-            assertTrue(url.find(i.key + "=" + i.value) >= 0, sprintf("%y is shown in %y", i.key, url));
+        foreach hash<auto> i in (exampleExpected().pairIterator()) {
+            assertTrue(url.find(i.key + "=" + i.value) >= 0, sprintf("%y is %y in %y", i.key, i.value, url));
         }
-        assertTrue(url.find("connect-timeout=" + Mask) >= 0, "connect-timeout is masked");
     }
 
     testOpenedConnection() {
@@ -227,7 +261,8 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             assertTrue(str.find("timezone=+01:00") >= 0, sprintf("timezone shown: %y", str));
             assertTrue(str.find("keepalives-idle=30") >= 0, sprintf("keepalives-idle shown: %y", str));
             assertTrue(str.find("tcp-user-timeout=15000") >= 0, sprintf("tcp-user-timeout shown: %y", str));
-            assertTrue(str.find("connect-timeout=" + Mask) >= 0, sprintf("connect-timeout masked: %y", str));
+            string ct = "connect-timeout=" + expected("connect-timeout", "7");
+            assertTrue(str.find(ct) >= 0, sprintf("%y in %y", ct, str));
             # the user name and the password are masked; the password is not searched for in the string, as the
             # database name, which is shown, can contain it (as in CI, where they are the same)
             assertTrue(str =~ /^(db:\/\/)?pgsql:\*\*\*\*\/\*\*\*\*@/, sprintf("credentials masked: %y", str));
