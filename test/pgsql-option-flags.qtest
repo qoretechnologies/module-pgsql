@@ -1,0 +1,275 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires pgsql
+%requires DbDataProvider
+%exec-class PgsqlOptionFlagsTest
+
+#! The pgsql driver registers its options with option flags and declares none of them sensitive (module-pgsql#89)
+/** A Qore library with DBI sensitive options (QORE_HAVE_DBI_SENSITIVE_OPTIONS, qore#7070) shows the value of an option
+    in the masked forms of a datasource (the masked string and hash, mask_datasource_options() and the safe URL of a
+    db:// connection) only if the loaded driver registers the option with option flags and does not declare it
+    sensitive; an option registered without option flags counts as undeclared and is always masked.  None of the
+    driver's options can hold a credential or a connection string, so each is registered with option flags and none
+    is sensitive.  The library still masks a value that a datasource string cannot show, and the value of an option
+    whose name it reads as naming a credential, whatever the driver declares; that name rule depends on the version of
+    the library (see NameRuleOptions).
+
+    The checks of the masked forms need no database; the check of a db:// connection opened on a real server needs
+    QORE_DB_CONNSTR_PGSQL and skips without it.  The test skips on a Qore without DBI sensitive options.
+*/
+class PgsqlOptionFlagsTest inherits QUnit::Test {
+    public {
+        #! the driver
+        const Driver = "pgsql";
+
+        #! the options of the driver: none is sensitive, and the library shows the value of each
+        /** except possibly the options of NameRuleOptions
+        */
+        const Options = (
+            "optimal-numbers",
+            "string-numbers",
+            "numeric-numbers",
+            "timezone",
+            "keepalives",
+            "keepalives-idle",
+            "keepalives-interval",
+            "keepalives-count",
+            "query-timeout",
+            "tcp-user-timeout",
+            "application-name",
+            "connect-timeout",
+        );
+
+        #! the options whose values the name rule of the library masks in some versions of the library
+        /** The name rule masks the value of an option whose name it reads as naming a credential, whatever the driver
+            declares.  Before qore#8811 it matched "conn" anywhere in a name, so it masks "connect-timeout"; with
+            qore#8811 it matches "conn" only as the last word of a name or in the name of a connection string, so it
+            shows the value.  The test therefore takes whether the value of such an option is shown from the running
+            library (the "showable" key of dbi_get_driver_options()), and checks that every masked form agrees with
+            it; the driver's own declaration (not sensitive) is checked as for the other options.  A library that does
+            not show the value must mask it by the name rule alone: the name must match the rule before qore#8811
+            (NameRuleBefore8811).
+        */
+        const NameRuleOptions = ("connect-timeout",);
+
+        #! the name rule of the library before qore#8811
+        const NameRuleBefore8811 = "(pass|pwd|secret|token|key|cred|conn|url|dsn|auth)";
+
+        #! an option that the driver registers only if the Qore library has cancellable polls
+        const OptionalOptions = ("query-timeout",);
+
+        #! the options of the masked forms
+        const ShowOpts = {"show_db": True, "show_options": True};
+
+        #! the masked value
+        const Mask = "****";
+
+        #! an example datasource string with a credential and options whose values can be shown
+        const Example = "pgsql:scott/tiger@orders%dbhost:5432{application-name=orders-svc,timezone=+01:00,"
+            "keepalives=1,keepalives-idle=30,keepalives-interval=5,keepalives-count=4,tcp-user-timeout=15000,"
+            "optimal-numbers=1,connect-timeout=7}";
+
+        #! the values of the options of Example that every version of the library shows
+        const ExampleShown = {
+            "application-name": "orders-svc",
+            "timezone": "+01:00",
+            "keepalives": "1",
+            "keepalives-idle": "30",
+            "keepalives-interval": "5",
+            "keepalives-count": "4",
+            "tcp-user-timeout": "15000",
+            "optimal-numbers": "1",
+        };
+
+        #! the value of connect-timeout in Example
+        const ExampleConnectTimeout = "7";
+    }
+
+    constructor() : QUnit::Test("PgsqlOptionFlagsTest", "1.0", \ARGV) {
+%ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
+        addTestCase("every option is registered with option flags, none sensitive", \testDeclared());
+        addTestCase("the masked datasource string shows the option values", \testMaskedString());
+        addTestCase("the masked datasource hash shows the option values", \testMaskedHash());
+        addTestCase("mask_datasource_options() shows the option values", \testMaskOptions());
+        addTestCase("values and options that are masked", \testMaskedValues());
+        addTestCase("the safe URL of a db:// connection", \testConnectionSafeUrl());
+        addTestCase("a db:// connection opened with the options", \testOpenedConnection());
+%else
+        addTestCase("DBI sensitive options", sub () { testSkip("this Qore has no DBI sensitive options (qore#7070)"); });
+%endif
+        set_return_value(main());
+    }
+
+%ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
+    #! returns True if the library shows the value of the option
+    /** True for every option, except an option of NameRuleOptions, for which the running library decides (qore#8811)
+    */
+    static bool shown(string opt) {
+        return inlist(opt, NameRuleOptions) ? dbi_get_driver_options(Driver){opt}.showable : True;
+    }
+
+    #! returns the value that the masked forms give for an option value that a datasource string can show
+    static string expected(string opt, string val) {
+        return shown(opt) ? val : Mask;
+    }
+
+    #! returns the options of Example as the masked forms give them
+    static hash<auto> exampleExpected() {
+        return ExampleShown + {"connect-timeout": expected("connect-timeout", ExampleConnectTimeout)};
+    }
+
+    testDeclared() {
+        hash<auto> opts = dbi_get_driver_options(Driver);
+        # the driver has no option that this test does not know, so a new option needs a decision here
+        foreach string opt in (keys opts) {
+            assertTrue(inlist(opt, Options), sprintf("%y is a known option", opt));
+        }
+        foreach string opt in (Options) {
+            if (!opts{opt}) {
+                assertTrue(inlist(opt, OptionalOptions), sprintf("%y is registered", opt));
+                continue;
+            }
+            assertEq(False, opts{opt}.sensitive, sprintf("%y is not sensitive", opt));
+            if (inlist(opt, NameRuleOptions)) {
+                # shown, or masked by the name rule before qore#8811 alone
+                assertTrue(opts{opt}.showable || regex(opt, NameRuleBefore8811, RE_Caseless),
+                    sprintf("%y is shown or masked by the name rule", opt));
+            } else {
+                # "showable" is True only for an option registered with option flags whose value can be shown
+                assertTrue(opts{opt}.showable, sprintf("%y is registered with option flags and shown", opt));
+            }
+            # the masked forms agree with the "showable" key of the library
+            assertEq(opts{opt}.showable ? "1" : Mask, mask_datasource_options(Driver, {opt: 1}){opt},
+                sprintf("%y is masked as the showable key says", opt));
+        }
+    }
+
+    testMaskedString() {
+        string str = mask_datasource(Example, ShowOpts);
+        string expected = "pgsql:" + Mask + "/" + Mask + "@orders%dbhost:5432{"
+            + (foldl $1 + "," + $2, (map $1.key + "=" + $1.value, exampleExpected().pairIterator())) + "}";
+        assertEq(expected, str);
+        assertFalse(str =~ /scott|tiger/, "no credential in the masked string");
+
+        # the masked description for messages shows no option, whatever the driver declares
+        str = mask_datasource(Example);
+        assertFalse(str =~ /orders-svc|application-name|scott|tiger/, "no option and no credential");
+    }
+
+    testMaskedHash() {
+        hash<auto> h = mask_datasource_hash(Example, ShowOpts);
+        assertEq(Driver, h.type);
+        assertEq(Mask, h.user);
+        assertFalse(h.hasKey("pass"), "no password");
+        assertEq("orders", h.db);
+        assertEq(exampleExpected(), h.options);
+
+        # the hash form of a datasource hash
+        h = mask_datasource_hash(parse_datasource(Example), ShowOpts);
+        assertEq(exampleExpected(), h.options);
+        assertFalse(h.hasKey("pass"), "no password");
+    }
+
+    testMaskOptions() {
+        hash<auto> opts = {
+            "application-name": "orders-svc",
+            "timezone": "Europe/Prague",
+            "keepalives": True,
+            "keepalives-idle": 30,
+            "keepalives-interval": 5,
+            "keepalives-count": 4,
+            "tcp-user-timeout": 15000,
+            "numeric-numbers": True,
+            "string-numbers": True,
+            "connect-timeout": 7,
+        };
+        if (dbi_get_driver_options(Driver)."query-timeout") {
+            opts."query-timeout" = 2500;
+        }
+        hash<auto> masked = mask_datasource_options(Driver, opts);
+        foreach hash<auto> i in (opts.pairIterator()) {
+            assertEq(expected(i.key, i.value.toString()), masked{i.key}, sprintf("%y as expected", i.key));
+        }
+    }
+
+    testMaskedValues() {
+        # a value that a datasource string cannot show is masked, though the option is not sensitive
+        hash<auto> masked = mask_datasource_options(Driver, {
+            "application-name": "user=x password=y",
+            "timezone": "a@b",
+            "keepalives-idle": {"a": 1},
+            "keepalives-count": (1, 2),
+            "tcp-user-timeout": "postgresql://u:p@h/db",
+            "keepalives-interval": "x;y",
+        });
+        foreach hash<auto> i in (masked.pairIterator()) {
+            assertEq(Mask, i.value, sprintf("%y is masked", i.key));
+        }
+
+        # an option that the driver does not declare is masked
+        assertEq({"password": Mask, "no-such-option": Mask},
+            mask_datasource_options(Driver, {"password": "tiger", "no-such-option": "x"}));
+
+        # a driver that is not loaded: every value is masked, also of the options that pgsql shows
+        assertEq({"application-name": Mask, "timezone": Mask},
+            mask_datasource_options("pgsql89-no-such-driver", {"application-name": "orders-svc", "timezone": "UTC"}));
+        assertEq({"application-name": Mask},
+            mask_datasource_hash("pgsql89-no-such-driver:scott/tiger@orders{application-name=orders-svc}",
+                ShowOpts).options);
+
+        # an option value with "@" makes a datasource string ambiguous: only the driver is shown
+        assertEq("pgsql:" + Mask, mask_datasource("pgsql:scott/tiger@orders{application-name=a@b}", ShowOpts));
+
+        # without show_options, no option is shown
+        assertFalse(mask_datasource(Example, {"show_db": True}) =~ /orders-svc/, "no option value");
+    }
+
+    testConnectionSafeUrl() {
+        DbDataProvider::DatasourceConnection conn("pgsql89", "pgsql89", "db://" + Example);
+        string url = conn.getInfo().url;
+        assertEq("db://" + mask_datasource(Example, ShowOpts), url);
+        assertFalse(url =~ /scott|tiger/, "no credential in the safe URL");
+        foreach hash<auto> i in (exampleExpected().pairIterator()) {
+            assertTrue(url.find(i.key + "=" + i.value) >= 0, sprintf("%y is %y in %y", i.key, i.value, url));
+        }
+    }
+
+    testOpenedConnection() {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+        string optstr = "application-name=pgsql89-test,timezone=+01:00,keepalives-idle=30,tcp-user-timeout=15000,"
+            "connect-timeout=7";
+        connstr = (connstr =~ /}$/) ? connstr.substr(0, -1) + "," + optstr + "}" : connstr + "{" + optstr + "}";
+        DbDataProvider::DatasourceConnection conn("pgsql89", "pgsql89", "db://" + connstr);
+        Datasource ds = cast<Datasource>(conn.get());
+        on_exit ds.close();
+        # the options reach the server
+        assertEq("pgsql89-test", ds.selectRow("select current_setting('application_name') as v").v);
+        assertEq(30, ds.getOption("keepalives-idle"));
+
+        string url = conn.getInfo().url;
+        foreach string str in (url, mask_datasource(ds.getConfigHash(), ShowOpts)) {
+            assertTrue(str.find("application-name=pgsql89-test") >= 0, sprintf("application-name shown: %y", str));
+            assertTrue(str.find("timezone=+01:00") >= 0, sprintf("timezone shown: %y", str));
+            assertTrue(str.find("keepalives-idle=30") >= 0, sprintf("keepalives-idle shown: %y", str));
+            assertTrue(str.find("tcp-user-timeout=15000") >= 0, sprintf("tcp-user-timeout shown: %y", str));
+            string ct = "connect-timeout=" + expected("connect-timeout", "7");
+            assertTrue(str.find(ct) >= 0, sprintf("%y in %y", ct, str));
+            # the user name and the password are masked; the password is not searched for in the string, as the
+            # database name, which is shown, can contain it (as in CI, where they are the same)
+            assertTrue(str =~ /^(db:\/\/)?pgsql:\*\*\*\*\/\*\*\*\*@/, sprintf("credentials masked: %y", str));
+        }
+        hash<auto> h = mask_datasource_hash(ds.getConfigHash(), ShowOpts);
+        assertEq(Mask, h.user);
+        assertFalse(h.hasKey("pass"), "no password in the masked hash");
+    }
+%endif
+}

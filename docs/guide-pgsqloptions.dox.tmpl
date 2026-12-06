@@ -38,6 +38,22 @@
 
     Options are stored separately for each connection.
 
+    @section pgsql_option_masking Option Values in Masked Datasource Forms
+
+    None of the driver's options can hold a credential or a connection string, so the driver registers every option
+    with DBI option flags and declares none of them sensitive.  In a %Qore version with DBI sensitive options
+    (\c QORE_HAVE_DBI_SENSITIVE_OPTIONS, %Qore 3.0), the values of the options are therefore shown in the forms of a
+    datasource that identify a connection, such as the safe URL of a \c db:// connection and
+    \c mask_datasource() with the \c show_options option (ex:
+    <tt>pgsql:****</tt><tt>/</tt><tt>****</tt><tt>\@orders%dbhost:5432{application-name=orders-svc,timezone=+01:00}</tt>),
+    and \c dbi_get_driver_options() gives \c "sensitive": @ref False for each of them.
+    %Qore still masks a value whatever the driver declares if the value cannot be shown in a datasource string (for
+    example an \c "application-name" with \c "=" or \c "@"), or if %Qore reads the option's name as naming a
+    credential: a %Qore version before
+    <a href="https://github.com/qoretechnologies/qore/issues/8811">issue 8811</a> does so for \c "connect-timeout",
+    as its name has \c "conn", and gives \c "showable": @ref False for it (\c "showable": @ref True for the other
+    options); see \c datasource_mask_options in the %Qore reference.
+
     @section pgsql_connection_options Connection Options
 
     The connection options (\c "keepalives", \c "keepalives-idle", \c "keepalives-interval", \c "keepalives-count", \c "connect-timeout", \c "tcp-user-timeout", and \c "application-name") are applied to the underlying \c libpq connection when it is established, so changing them on an already-open \c Datasource or \c DatasourcePool takes effect on the next connection.

@@ -855,11 +855,15 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     methods.add(QDBI_METHOD_OPT_SET, pgsql_opt_set);
     methods.add(QDBI_METHOD_OPT_GET, pgsql_opt_get);
 
-    // the options choose nothing (no connection target, no credential): with a Qore library that has destination
-    // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
-    // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
+    // every option is registered with option flags, which is the driver's decision about the option: none of the
+    // options can hold a credential or a connection string (no QDBI_OPT_SENSITIVE), so the Qore library can show
+    // their values in the masked forms of a datasource, such as the safe URL of a db:// connection (qore#7070,
+    // module-pgsql#89), and none chooses the connection target (no QDBI_OPT_DESTINATION, as the driver declares
+    // DBI_CAP_DESTINATION_OPTIONS; qore#8346); the variant with option flags exists since DBI sensitive options
+    // (QORE_HAVE_DBI_SENSITIVE_OPTIONS, qore#7070), which a Qore library with DBI destination options (qore#8343) also
+    // has; an older library has only the variant without option flags
     auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
-#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+#ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
         methods.registerOption(name, desc, type, 0);
 #else
         methods.registerOption(name, desc, type);
