@@ -3962,7 +3962,7 @@ int QorePgsqlStatement::exec(const QoreString* str, const QoreListNode* args, Ex
     if (parse(qstr.get(), args, xsink))
         return -1;
 
-    printd(5, "QorePgsqlStatement::exec() nParams: %d args: %p (len: %d) sql: %s\n", nParams, args,
+    printd(5, "QorePgsqlStatement::exec() nParams: %d args: %p (len: %zu) sql: %s\n", nParams, args,
         args ? args->size() : 0, qstr->c_str());
 
     return execIntern(qstr->c_str(), xsink);
