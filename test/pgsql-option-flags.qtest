@@ -214,7 +214,6 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         string optstr = "application-name=pgsql89-test,timezone=+01:00,keepalives-idle=30,tcp-user-timeout=15000,"
             "connect-timeout=7";
         connstr = (connstr =~ /}$/) ? connstr.substr(0, -1) + "," + optstr + "}" : connstr + "{" + optstr + "}";
-        *string pass = parse_datasource(connstr).pass;
         DbDataProvider::DatasourceConnection conn("pgsql89", "pgsql89", "db://" + connstr);
         Datasource ds = cast<Datasource>(conn.get());
         on_exit ds.close();
@@ -229,10 +228,13 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             assertTrue(str.find("keepalives-idle=30") >= 0, sprintf("keepalives-idle shown: %y", str));
             assertTrue(str.find("tcp-user-timeout=15000") >= 0, sprintf("tcp-user-timeout shown: %y", str));
             assertTrue(str.find("connect-timeout=" + Mask) >= 0, sprintf("connect-timeout masked: %y", str));
-            if (pass) {
-                assertEq(-1, str.find(pass), "the password is not shown");
-            }
+            # the user name and the password are masked; the password is not searched for in the string, as the
+            # database name, which is shown, can contain it (as in CI, where they are the same)
+            assertTrue(str =~ /^(db:\/\/)?pgsql:\*\*\*\*\/\*\*\*\*@/, sprintf("credentials masked: %y", str));
         }
+        hash<auto> h = mask_datasource_hash(ds.getConfigHash(), ShowOpts);
+        assertEq(Mask, h.user);
+        assertFalse(h.hasKey("pass"), "no password in the masked hash");
     }
 %endif
 }
