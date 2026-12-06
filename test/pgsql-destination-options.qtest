@@ -86,8 +86,11 @@ nothing sub set_host(Datasource ds, string host) {
         sm.setNetworkDefaultPolicy(True);
         sm.setFilesystemDefaultPolicy(True);
         sm.addNetworkDeniedIPRange("127.0.0.0/8");
-        # only the network policy is tested here
+        # only the network policy is tested here: the sandboxed code may choose the target of a datasource
+        # (qore#8320), in a Qore that has the raw datasource policy
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
         sm.setRawDatasourcePolicy(True);
+%endif
         Program p(PO_NO_CHILD_PO_RESTRICTIONS);
         p.loadModule(Driver);
         p.parse(Source, "pgsql-destination-options");
