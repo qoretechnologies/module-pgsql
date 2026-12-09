@@ -3915,6 +3915,14 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
                 return -1;
             }
 
+            // the sandbox must allow the reconnect; when it is refused, no connection is made, and the connection is
+            // aborted when the driver call ends
+            if (conn->checkReconnect(xsink)) {
+                PQclear(res);
+                res = nullptr;
+                return -1;
+            }
+
             PQreset(conn->get());
 
             // a new session has the server's default client encoding and zone; set the connection's own before
@@ -5580,6 +5588,11 @@ int QorePGConnection::checkStandbyReadOnly(const PGresult* res, ExceptionSink* x
     if (ds->activeTransaction()) {
         doLostConnectionError(true, res, xsink);
     }
+    // the sandbox must allow the reconnect; when it is refused, no connection is made, and the connection is aborted
+    // when the driver call ends
+    if (checkReconnect(xsink)) {
+        return -1;
+    }
     PQreset(pc);
     // a new session has the server's default client encoding and zone; set the connection's own before anything
     // else runs, as after any reconnection
@@ -5606,6 +5619,34 @@ QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSi
     }
 
     return arg;
+}
+
+int QorePGConnection::checkReconnect(ExceptionSink* xsink) {
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+    if (abort_pending) {
+        // a reconnect was refused in this driver call already, and the connection is aborted when the call ends
+        if (!*xsink) {
+            xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the reconnect of the PostgreSQL connection was "
+                "refused by the sandbox; the connection is closed and is checked again when it is reopened");
+        }
+        return -1;
+    }
+    // the check is made with a sink of its own: the operation can have raised an exception already (ex: the loss
+    // of the transaction), which the check must not take as its own refusal
+    ExceptionSink check_xsink;
+    if (qore_dbi_check_reconnect(ds, &check_xsink)) {
+        abort_pending = true;
+        if (!check_xsink) {
+            // a refusal without an exception of its own is a refusal all the same
+            xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the reconnect of the PostgreSQL connection was "
+                "refused by the sandbox");
+        } else {
+            xsink->assimilate(check_xsink);
+        }
+        return -1;
+    }
+#endif
+    return 0;
 }
 
 void QorePGConnection::doLostConnectionError(bool in_trans, const PGresult* res, ExceptionSink* xsink) const {
