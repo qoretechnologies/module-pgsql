@@ -5,6 +5,11 @@
     @tableofcontents
 
     @section pgsql35 pgsql Driver Version 3.5
+    - <b>Security</b>: in a %Qore version that checks a driver's own reconnects, the driver checks every reconnect
+      that it makes itself (after the server closed a connection, or after a hot standby refused a write) against
+      the sandbox policies in force at the time, and a refused reconnect makes no connection and closes the
+      connection, so that its next use opens it again with the checks of an open (see @ref pgsqlsandboxreconnect)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8669">issue 8669</a>)
     - the driver registers its options with DBI option flags and declares none of them sensitive, so the values of
       its options, such as \c "application-name", \c "timezone" and the keepalive options, are shown in the masked
       forms of a datasource that identify a connection instead of \c **** (see @ref pgsql_option_masking)

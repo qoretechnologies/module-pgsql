@@ -606,6 +606,10 @@ protected:
     QorePGBulkCopyState* bulk_copy = nullptr;
 #endif
 
+    //! true if the sandbox refused a reconnect of the connection: the driver call that needed it aborts the
+    //! connection when it ends (QorePGAbortGuard), so that the next use reopens it with Datasource::open()
+    bool abort_pending = false;
+
 public:
     DLLLOCAL QorePGConnection(Datasource* d, const char *str, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned = PgsqlPinnedSockets());
@@ -958,6 +962,23 @@ public:
 
     DLLLOCAL void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink) const;
 
+    //! Checks a reconnect that the driver makes itself (PQreset()) against the sandbox before it is made
+    /** libpq reconnects without Datasource::open(), which checks a connection against the sandbox; the reconnect is
+        checked with the policies in force now by qore_dbi_check_reconnect() (qore#8669).  When it is refused, the
+        exception is raised, the connection is left as it is (no reconnect is made), and the connection is aborted
+        when the driver call ends (QorePGAbortGuard), so that its next use reopens it with Datasource::open(), which
+        checks it again.  The connection is not aborted here: the objects of the driver call, which the abort
+        deletes, are still in use.
+
+        @return 0 if the driver may reconnect, -1 if not (exception raised)
+    */
+    DLLLOCAL int checkReconnect(ExceptionSink* xsink);
+
+    //! returns true if a reconnect of the connection was refused, and the connection is to be aborted
+    DLLLOCAL bool abortPending() const {
+        return abort_pending;
+    }
+
 private:
     //! Sets the values that are masked in messages from the datasource's values
     DLLLOCAL void initSecrets();
@@ -969,6 +990,37 @@ private:
     /** @return 0 for success, -1 for error (exception raised)
     */
     DLLLOCAL int applySessionTimeZone(const QorePGTimeZoneSpec& spec, ExceptionSink* xsink);
+};
+
+//! Aborts the connection of a datasource when a driver call in which a reconnect was refused ends
+/** Placed at the start of every driver method that runs SQL on an open connection; the abort closes the connection
+    and the statements prepared on it, which deletes the driver's objects (the connection and the statements), so it
+    is made only once the driver call no longer uses them (qore#8669)
+*/
+class QorePGAbortGuard {
+public:
+    DLLLOCAL QorePGAbortGuard(Datasource* ds, ExceptionSink* xsink) : ds(ds), xsink(xsink) {
+    }
+
+    DLLLOCAL ~QorePGAbortGuard() {
+        QorePGConnection* pc = ds->getPrivateData<QorePGConnection>();
+        // a refusal while the datasource is opened fails the open, which deletes the connection
+        if (pc && pc->abortPending() && ds->isOpen()) {
+            try {
+                // deletes the connection
+                ds->connectionAborted(xsink);
+            } catch (const std::bad_alloc&) {
+                xsink->outOfMemory();
+            }
+        }
+    }
+
+    QorePGAbortGuard(const QorePGAbortGuard&) = delete;
+    QorePGAbortGuard& operator=(const QorePGAbortGuard&) = delete;
+
+private:
+    Datasource* ds;
+    ExceptionSink* xsink;
 };
 
 #ifdef HAVE_ARPA_INET_H
