@@ -1,0 +1,499 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - sandbox network and filesystem policy of the driver's own libpq reconnect (PQreset())
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%requires QUnit
+%requires Util
+%requires FsUtil
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+
+%exec-class PgsqlReconnectSandboxTest
+
+#! forwards the connections made to a UNIX socket of its own to the database, and counts them
+/** The datasources of the cases connect to the database through it, so that a case knows whether the driver made a
+    connection: a refused reconnect makes none.  A connection is counted when it is accepted, which precedes the
+    end of its libpq connection attempt, as the server's answer comes through the forwarder.
+*/
+class PgsqlConnectionForwarder {
+    public {
+        #! the directory of the socket, which the datasources name as their host
+        string dir;
+        #! the port in the name of the socket
+        int port;
+    }
+
+    private {
+        #! the socket that the datasources connect to
+        Socket listener();
+        #! the path of the socket
+        string path;
+        #! the target of the connections to the database: a host and port or the path of a UNIX socket
+        string target;
+        #! the number of connections accepted
+        Counter accepted();
+        #! the threads of the forwarder
+        Counter threads();
+        #! True once the forwarder is stopped
+        bool stopping;
+    }
+
+    #! starts forwarding to the database of the connection parameters
+    constructor(hash<auto> c) {
+        port = c.port ?? PgsqlReconnectSandboxTest::DefaultPort;
+        if (c.host && c.host !~ /^\//) {
+            target = sprintf("%s:%d", c.host =~ /:/ ? "[" + c.host + "]" : c.host, port);
+        } else {
+            *string sock_dir = c.host;
+            if (!sock_dir) {
+                foreach string d in (PgsqlReconnectSandboxTest::DefaultSocketDirs) {
+                    if (is_socket(d + "/.s.PGSQL." + port)) {
+                        sock_dir = d;
+                        break;
+                    }
+                }
+            }
+            target = (sock_dir ?? PgsqlReconnectSandboxTest::DefaultSocketDirs[0]) + "/.s.PGSQL." + port;
+        }
+        # a socket path longer than sockaddr_un.sun_path (104 bytes on macOS) cannot be used: a long TMPDIR is not
+        string base = tmp_location();
+        if (base.size() > 60) {
+            base = "/tmp";
+        }
+        dir = make_tmp_dir("qore-8669-", NOTHING, base);
+        path = dir + "/.s.PGSQL." + port;
+        listener.bind(path);
+        listener.listen();
+        threads.inc();
+        background acceptConnections();
+    }
+
+    #! returns the number of connections accepted
+    int connections() {
+        return accepted.getCount();
+    }
+
+    #! stops accepting connections and waits for the forwarded connections to end, after the datasources closed
+    stop() {
+        if (stopping) {
+            return;
+        }
+        stopping = True;
+        # the accepting thread is waiting in accept(); a connection of its own ends it
+        {
+            Socket s();
+            s.connect(path);
+            s.close();
+        }
+        threads.waitForZero();
+        listener.close();
+        if (is_socket(path)) {
+            unlink(path);
+        }
+        rmdir(dir);
+    }
+
+    private acceptConnections() {
+        on_exit threads.dec();
+        while (True) {
+            Socket client = listener.accept();
+            if (stopping) {
+                client.close();
+                break;
+            }
+            accepted.inc();
+            threads.inc();
+            background forward(client);
+        }
+    }
+
+    private forward(Socket client) {
+        on_exit threads.dec();
+        on_exit client.close();
+        Socket server();
+        try {
+            server.connect(target);
+        } catch (hash<ExceptionInfo> ex) {
+            return;
+        }
+        on_exit server.close();
+        list<hash<SocketPollInfo>> items = (
+            <SocketPollInfo>{"events": SOCK_POLLIN, "socket": client},
+            <SocketPollInfo>{"events": SOCK_POLLIN, "socket": server},
+        );
+        try {
+            while (True) {
+                foreach hash<SocketPollInfo> i in (Socket::poll(items, -1)) {
+                    Socket from = i.socket;
+                    Socket to = (from == client) ? server : client;
+                    # the data that is available; a closed connection raises SOCKET-CLOSED, which ends the forwarding
+                    to.send(from.recvBinary(0, 0));
+                }
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            # either side closed the connection: both are closed
+        }
+    }
+}
+
+#! The driver's own reconnect of a lost connection is checked against the sandbox (qore#8669)
+/** When the server closes a connection, the driver reconnects it with libpq (PQreset()) without
+    Datasource::open(), and it resets a connection whose writes a hot standby refuses; before each reconnect it calls
+    qore_dbi_check_reconnect(), which decides the reconnect with the policies in force at that time.  A refused
+    reconnect makes no connection: the operation raises the denial, the datasource is aborted, and its next use
+    reopens it through Datasource::open(), which checks it again.
+
+    The datasources are opened by code that a sandbox governs and used by the test, which tightens the policy of the
+    sandbox while the connection is open, after it ended the connection's server process with
+    \c pg_terminate_backend() from a connection of its own.  They connect through a PgsqlConnectionForwarder, which
+    counts the connections that the driver makes, and the test denies the socket of the forwarder; each has an
+    application name of its own, so that its sessions can be counted in \c pg_stat_activity.
+
+    The cases use the database of \c QORE_DB_CONNSTR_PGSQL (by TCP or by a UNIX socket), and skip if it cannot be
+    reached; the hot standby cases use \c QORE_DB_CONNSTR_PGSQL_STANDBY, a connection to a hot standby, and skip
+    if it is not set.  Needs PostgreSQL 14 or later (pg_terminate_backend() with a timeout, which returns once the
+    server process has exited) and a Qore with qore_dbi_check_reconnect(); the test skips otherwise.
+*/
+class PgsqlReconnectSandboxTest inherits QUnit::Test {
+    public {
+        #! the port that libpq uses by default
+        const DefaultPort = 5432;
+
+        #! the socket directories that libpq uses by default
+        const DefaultSocketDirs = ("/var/run/postgresql", "/tmp");
+
+        #! the query that returns the server process of the session
+        const PidSql = "select pg_catalog.pg_backend_pid() as pid";
+
+        #! the error of a reconnect to the denied socket of the forwarder
+        const Denied = "FILESYSTEM-ACCESS-DENIED";
+    }
+
+    private {
+        #! a sequence for the application names of the cases
+        int seq = 0;
+    }
+
+    constructor() : QUnit::Test("PgsqlReconnectSandboxTest", "1.0", \ARGV) {
+        addTestCase("a reconnect that the policy allows", \testAllowed());
+        addTestCase("a reconnect to a destination that the tightened policy denies", \testDenied());
+        addTestCase("a reconnect denied in a transaction", \testDeniedInTransaction());
+        addTestCase("a reconnect of a prepared statement denied", \testDeniedStatement());
+        addTestCase("the raw datasource policy revoked", \testRawPolicyRevoked());
+        addTestCase("a connection opened without checked destinations", \testUncheckedAtOpen());
+        addTestCase("a connection that no sandbox restricts", \testUnrestricted());
+        addTestCase("a hot standby reset that the policy allows", \testStandbyAllowed());
+        addTestCase("a hot standby reset that the tightened policy denies", \testStandbyDenied());
+        set_return_value(main());
+    }
+
+    setUp() {
+        if (!haveReconnectCheck()) {
+            testSkip("this Qore does not check a driver's own reconnect against the sandbox");
+        }
+        if (PlatformOS == "Windows") {
+            testSkip("the cases connect through a UNIX socket");
+        }
+    }
+
+    #! returns True if this Qore checks a DBI driver's own reconnect (qore#8669): it has the raw datasource policy
+    #! and the DBI sandbox check that the check builds on
+    static bool haveReconnectCheck() {
+        Program p(PO_NEW_STYLE);
+        try {
+            p.parse("int sub f() { return DBI_CAP_LOCAL_ONLY; }", "check");
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        return True;
+%else
+        return False;
+%endif
+    }
+
+    #! a sandbox that lets its code choose the target of a datasource and allows everything else, with a restricting
+    #! rule (a denied range where no test database can be: TEST-NET-3, RFC 5737), so that it restricts the connection
+    static SandboxManager restricting() {
+        SandboxManager sm = PgsqlReconnectSandboxTest::allowing();
+        sm.addNetworkDeniedIPRange("203.0.113.0/24");
+        return sm;
+    }
+
+    #! a sandbox that lets its code choose the target of a datasource and restricts nothing
+    static SandboxManager allowing() {
+        SandboxManager sm();
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        return sm;
+    }
+
+    #! returns a datasource opened by code that the sandbox governs
+    static Datasource openSandboxed(SandboxManager sm, hash<auto> c) {
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse("Datasource sub open(hash<auto> c) { Datasource ds(c); ds.open(); return ds; }", "sandboxed");
+        return p.callFunction("open", c);
+    }
+
+    #! returns the errors of an exception and the exceptions chained to it
+    static list<string> exErrors(hash<ExceptionInfo> ex) {
+        list<string> rv = (ex.err,);
+        while (ex.next) {
+            ex = ex.next;
+            rv += ex.err;
+        }
+        return rv;
+    }
+
+    #! returns the server process of the datasource's session, or the errors of the query
+    static auto backendPid(AbstractDatasource ds) {
+        try {
+            int rv = ds.selectRow(PidSql).pid;
+            ds.commit();
+            return rv;
+        } catch (hash<ExceptionInfo> ex) {
+            return PgsqlReconnectSandboxTest::exErrors(ex);
+        }
+    }
+
+    #! returns the connection parameters from the environment variable, or skips the case
+    /** Every datasource has an application name of its own
+    */
+    hash<auto> params(string var = "QORE_DB_CONNSTR_PGSQL") {
+        if (!ENV{var}) {
+            testSkip(sprintf("set %s to a PostgreSQL database", var));
+        }
+        hash<auto> c = parse_datasource(ENV{var});
+        try {
+            Datasource ds(c);
+            ds.open();
+            on_exit ds.close();
+            if (ds.getServerVersion() < 140000) {
+                testSkip("PostgreSQL 14 or later is needed to wait for a terminated backend");
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "TEST-SKIPPED-EXCEPTION") {
+                rethrow;
+            }
+            testSkip(sprintf("the database of %s cannot be reached: %s", var, ex.err));
+        }
+        c.options = (c.options ?? {}) + {"application-name": sprintf("qore-8669-%d-%d", getpid(), ++seq)};
+        return c;
+    }
+
+    #! returns the connection parameters of a connection through the forwarder
+    static hash<auto> forwarded(hash<auto> c, PgsqlConnectionForwarder fwd) {
+        return c + {"host": fwd.dir, "port": fwd.port};
+    }
+
+    #! ends the server process with an unrestricted connection of its own, and waits until it has exited
+    terminate(hash<auto> c, int pid) {
+        Datasource admin(c - "options");
+        on_exit admin.close();
+        assertTrue(admin.selectRow("select pg_catalog.pg_terminate_backend(%v, 60000) as done", pid).done,
+            "the server process ended");
+        admin.commit();
+    }
+
+    #! returns the number of sessions of the application name of the connection
+    static int sessions(hash<auto> c) {
+        Datasource admin(c - "options");
+        on_exit admin.close();
+        int rv = admin.selectRow("select count(*)::int as n from pg_catalog.pg_stat_activity "
+            "where application_name = %v", c.options."application-name").n;
+        admin.commit();
+        return rv;
+    }
+
+    #! asserts that the operation's errors are the denial, after the given errors
+    assertDenied(auto result, *list<string> before) {
+        assertEq((before ?? ()) + (Denied,), result, "the reconnect was refused");
+    }
+
+    #! asserts that the refused reconnect made no connection
+    assertNoConnection(hash<auto> c, PgsqlConnectionForwarder fwd, int connections) {
+        assertEq(connections, fwd.connections(), "the refused reconnect made no connection");
+        assertEq(0, sessions(c), "the connection has no session");
+    }
+
+    testAllowed() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        Datasource ds = openSandboxed(restricting(), forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        assertEq(1, fwd.connections());
+        terminate(c, pid);
+        auto new_pid = backendPid(ds);
+        assertEq(Type::Int, new_pid.type(), "the connection was reestablished");
+        assertNeq(pid, new_pid);
+        assertEq(2, fwd.connections(), "the reconnect connected through the checked socket");
+        assertEq(1, sessions(c));
+    }
+
+    testDenied() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        SandboxManager sm = restricting();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        terminate(c, pid);
+        sm.addFilesystemDeniedPath(fwd.dir);
+        assertDenied(backendPid(ds));
+        assertNoConnection(c, fwd, 1);
+        # the next use reopens the datasource, which checks the connection again
+        assertDenied(backendPid(ds));
+        assertNoConnection(c, fwd, 1);
+    }
+
+    testDeniedInTransaction() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        SandboxManager sm = restricting();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        ds.beginTransaction();
+        int pid = ds.selectRow(PidSql).pid;
+        terminate(c, pid);
+        sm.addFilesystemDeniedPath(fwd.dir);
+        # the transaction is lost with the connection, and the reconnect is refused
+        assertDenied(backendPid(ds), ("DBI:PGSQL:CONNECTION-ERROR",));
+        assertNoConnection(c, fwd, 1);
+    }
+
+    testDeniedStatement() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        SandboxManager sm = restricting();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(PidSql);
+        assertTrue(stmt.next());
+        int pid = stmt.fetchRow().pid;
+        stmt.close();
+        ds.commit();
+        terminate(c, pid);
+        sm.addFilesystemDeniedPath(fwd.dir);
+        # the statement is executed again on the lost connection
+        stmt.prepare(PidSql);
+        try {
+            stmt.exec();
+            assertTrue(False, "the reconnect of the statement was refused");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq((Denied,), exErrors(ex), "the reconnect was refused");
+        }
+        assertNoConnection(c, fwd, 1);
+    }
+
+    testRawPolicyRevoked() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        SandboxManager sm = restricting();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        terminate(c, pid);
+        sm.setRawDatasourcePolicy(False);
+        assertEq(("DATASOURCE-ACCESS-DENIED",), backendPid(ds), "the reconnect was refused");
+        assertNoConnection(c, fwd, 1);
+    }
+
+    testUncheckedAtOpen() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        # no restriction at open: no destination was checked
+        SandboxManager sm = allowing();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        terminate(c, pid);
+        # a rule that does not deny the destination makes the sandbox restrict the connection
+        sm.addNetworkDeniedIPRange("203.0.113.0/24");
+        assertEq(("NETWORK-ACCESS-DENIED",), backendPid(ds), "the reconnect was refused");
+        assertNoConnection(c, fwd, 1);
+        # the refused reconnect aborted the connection: the next use reopens it, which checks its destination, so
+        # it may reconnect
+        auto new_pid = backendPid(ds);
+        assertEq(Type::Int, new_pid.type(), "the datasource was reopened");
+        assertEq(2, fwd.connections());
+        terminate(c, new_pid);
+        auto last_pid = backendPid(ds);
+        assertEq(Type::Int, last_pid.type(), "the connection was reestablished");
+        assertNeq(new_pid, last_pid);
+        assertEq(3, fwd.connections());
+        assertEq(1, sessions(c));
+    }
+
+    testUnrestricted() {
+        hash<auto> c = params();
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        Datasource ds(forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        terminate(c, pid);
+        auto new_pid = backendPid(ds);
+        assertEq(Type::Int, new_pid.type(), "the connection was reestablished");
+        assertNeq(pid, new_pid);
+        assertEq(2, fwd.connections());
+        assertEq(1, sessions(c));
+    }
+
+    #! returns the errors of a write on a hot standby, which refuses it
+    static list<string> write(Datasource ds) {
+        try {
+            ds.exec("create temporary table pgsql_reconnect_sandbox (id int)");
+        } catch (hash<ExceptionInfo> ex) {
+            return exErrors(ex);
+        }
+        return ();
+    }
+
+    testStandbyAllowed() {
+        hash<auto> c = params("QORE_DB_CONNSTR_PGSQL_STANDBY");
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        Datasource ds = openSandboxed(restricting(), forwarded(c, fwd));
+        on_exit ds.close();
+        int pid = backendPid(ds);
+        # the refused write resets the connection, so the next statement reaches the server of the address again
+        assertEq(("DBI:PGSQL:ERROR",), write(ds));
+        assertEq(2, fwd.connections(), "the reset connected through the checked socket");
+        auto new_pid = backendPid(ds);
+        assertEq(Type::Int, new_pid.type(), "the connection was reset");
+        assertNeq(pid, new_pid);
+        assertEq(1, sessions(c));
+    }
+
+    testStandbyDenied() {
+        hash<auto> c = params("QORE_DB_CONNSTR_PGSQL_STANDBY");
+        PgsqlConnectionForwarder fwd(c);
+        on_exit fwd.stop();
+        SandboxManager sm = restricting();
+        Datasource ds = openSandboxed(sm, forwarded(c, fwd));
+        on_exit ds.close();
+        backendPid(ds);
+        sm.addFilesystemDeniedPath(fwd.dir);
+        # the write is refused, and so is the reset, which aborts the connection: its session is closed
+        assertDenied(write(ds), ("DBI:PGSQL:ERROR",));
+        assertNoConnection(c, fwd, 1);
+        assertDenied(backendPid(ds));
+        assertNoConnection(c, fwd, 1);
+    }
+}

@@ -101,25 +101,32 @@ static int pgsql_caps = DBI_CAP_TRANSACTION_MANAGEMENT
 
 DBIDriver *DBID_PGSQL = nullptr;
 
+// every driver method that can run SQL on an open connection, and so reconnect it, starts with a QorePGAbortGuard,
+// which aborts the connection when the method ends if the sandbox refused the reconnect (qore#8669)
+
 static int qore_pgsql_commit(Datasource* ds, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->commit(xsink);
 }
 
 static int qore_pgsql_rollback(Datasource* ds, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->rollback(xsink);
 }
 
 static int qore_pgsql_begin_transaction(Datasource* ds, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->begin_transaction(xsink);
 }
 
 static QoreValue qore_pgsql_select_rows(Datasource* ds, const QoreString *qstr, const QoreListNode* args, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->selectRows(qstr, args, xsink);
@@ -128,6 +135,7 @@ static QoreValue qore_pgsql_select_rows(Datasource* ds, const QoreString *qstr, 
 #ifdef QDBI_METHOD_SELECT_TYPED
 static QoreValue qore_pgsql_select_rows_typed(Datasource* ds, const QoreString* qstr, const QoreListNode* args,
         ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
 
     return pc->selectRowsTyped(qstr, args, xsink);
@@ -135,12 +143,14 @@ static QoreValue qore_pgsql_select_rows_typed(Datasource* ds, const QoreString* 
 #endif
 
 static QoreHashNode* qore_pgsql_select_row(Datasource* ds, const QoreString *qstr, const QoreListNode* args, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->selectRow(qstr, args, xsink);
 }
 
 static QoreValue qore_pgsql_select(Datasource* ds, const QoreString *qstr, const QoreListNode* args, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->select(qstr, args, xsink);
@@ -149,6 +159,7 @@ static QoreValue qore_pgsql_select(Datasource* ds, const QoreString *qstr, const
 #ifdef QDBI_METHOD_SELECT_TYPED
 static QoreValue qore_pgsql_select_typed(Datasource* ds, const QoreString* qstr, const QoreListNode* args,
         ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
 
     return pc->selectTyped(qstr, args, xsink);
@@ -158,6 +169,7 @@ static QoreValue qore_pgsql_select_typed(Datasource* ds, const QoreString* qstr,
 #ifdef QDBI_METHOD_SELECT_COLUMNAR
 static QoreColumnarResult* qore_pgsql_select_columnar(Datasource* ds, const QoreString* qstr,
         const QoreListNode* args, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
 
     return pc->selectColumnar(qstr, args, xsink);
@@ -165,12 +177,14 @@ static QoreColumnarResult* qore_pgsql_select_columnar(Datasource* ds, const Qore
 #endif
 
 static QoreValue qore_pgsql_exec(Datasource* ds, const QoreString *qstr, const QoreListNode* args, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
 
     return pc->exec(qstr, args, xsink);
 }
 
 static QoreValue qore_pgsql_execRaw(Datasource* ds, const QoreString *qstr, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(ds, xsink);
    QorePGConnection *pc = (QorePGConnection *)ds->getPrivateData();
    return pc->execRaw(qstr, xsink);
 }
@@ -178,16 +192,19 @@ static QoreValue qore_pgsql_execRaw(Datasource* ds, const QoreString *qstr, Exce
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
 static int qore_pgsql_bulk_load_begin(Datasource* ds, const QoreString* table, const QoreListNode* columns,
         const QoreHashNode* options, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
     return pc->bulkLoadBegin(table, columns, options, xsink);
 }
 
 static int qore_pgsql_bulk_load_rows(Datasource* ds, const QoreHashNode* rows, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
     return pc->bulkLoadRows(rows, xsink);
 }
 
 static int qore_pgsql_bulk_load_end(Datasource* ds, bool success, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
     return pc->bulkLoadEnd(success, xsink);
 }
@@ -654,6 +671,7 @@ static QoreValue qore_pgsql_get_client_version(const Datasource* ds, ExceptionSi
 }
 
 static int pgsql_stmt_prepare(SQLStatement* stmt, const QoreString& str, const QoreListNode* args, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    assert(!stmt->getPrivateData());
 
    QorePgsqlPreparedStatement* bg = new QorePgsqlPreparedStatement(stmt->getDatasource());
@@ -663,6 +681,7 @@ static int pgsql_stmt_prepare(SQLStatement* stmt, const QoreString& str, const Q
 }
 
 static int pgsql_stmt_prepare_raw(SQLStatement* stmt, const QoreString& str, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    assert(!stmt->getPrivateData());
 
    QorePgsqlPreparedStatement* bg = new QorePgsqlPreparedStatement(stmt->getDatasource());
@@ -672,6 +691,7 @@ static int pgsql_stmt_prepare_raw(SQLStatement* stmt, const QoreString& str, Exc
 }
 
 static int pgsql_stmt_bind(SQLStatement* stmt, const QoreListNode& l, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement* )stmt->getPrivateData();
    assert(bg);
 
@@ -684,6 +704,7 @@ static int pgsql_stmt_bind_placeholders(SQLStatement* stmt, const QoreListNode& 
 }
 
 static int pgsql_stmt_bind_values(SQLStatement* stmt, const QoreListNode& l, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement* )stmt->getPrivateData();
    assert(bg);
 
@@ -691,6 +712,7 @@ static int pgsql_stmt_bind_values(SQLStatement* stmt, const QoreListNode& l, Exc
 }
 
 static int pgsql_stmt_exec(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement* )stmt->getPrivateData();
    assert(bg);
 
@@ -703,6 +725,7 @@ static int pgsql_stmt_define(SQLStatement* stmt, ExceptionSink* xsink) {
 }
 
 static int pgsql_stmt_affected_rows(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -710,6 +733,7 @@ static int pgsql_stmt_affected_rows(SQLStatement* stmt, ExceptionSink* xsink) {
 }
 
 static QoreHashNode* pgsql_stmt_get_output(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -717,6 +741,7 @@ static QoreHashNode* pgsql_stmt_get_output(SQLStatement* stmt, ExceptionSink* xs
 }
 
 static QoreHashNode* pgsql_stmt_get_output_rows(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -724,6 +749,7 @@ static QoreHashNode* pgsql_stmt_get_output_rows(SQLStatement* stmt, ExceptionSin
 }
 
 static QoreHashNode* pgsql_stmt_fetch_row(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -731,6 +757,7 @@ static QoreHashNode* pgsql_stmt_fetch_row(SQLStatement* stmt, ExceptionSink* xsi
 }
 
 static QoreListNode* pgsql_stmt_fetch_rows(SQLStatement* stmt, int rows, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -738,6 +765,7 @@ static QoreListNode* pgsql_stmt_fetch_rows(SQLStatement* stmt, int rows, Excepti
 }
 
 static QoreHashNode* pgsql_stmt_fetch_columns(SQLStatement* stmt, int rows, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -746,6 +774,7 @@ static QoreHashNode* pgsql_stmt_fetch_columns(SQLStatement* stmt, int rows, Exce
 
 #ifdef QDBI_METHOD_STMT_FETCH_COLUMNAR
 static QoreColumnarResult* pgsql_stmt_fetch_columnar(SQLStatement* stmt, int rows, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -754,6 +783,7 @@ static QoreColumnarResult* pgsql_stmt_fetch_columnar(SQLStatement* stmt, int row
 #endif
 
 static QoreHashNode* pgsql_stmt_describe(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -761,6 +791,7 @@ static QoreHashNode* pgsql_stmt_describe(SQLStatement* stmt, ExceptionSink* xsin
 }
 
 static bool pgsql_stmt_next(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
@@ -778,6 +809,7 @@ static int pgsql_stmt_close(SQLStatement* stmt, ExceptionSink* xsink) {
 }
 
 static int pgsql_opt_set(Datasource* ds, const char* opt, const QoreValue val, ExceptionSink* xsink) {
+    QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
     return pc->setOption(opt, val, xsink);
 }
