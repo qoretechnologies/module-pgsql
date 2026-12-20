@@ -3929,12 +3929,11 @@ static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
         return QpgTxControl::Commit;
     }
     if (qpg_kw_match(p, "rollback") || qpg_kw_match(p, "abort")
-            || qpg_kw_match(p, "begin") || qpg_kw_match(p, "savepoint")
-            || qpg_kw_match(p, "release")) {
+            || qpg_kw_match(p, "savepoint") || qpg_kw_match(p, "release")) {
         return QpgTxControl::Other;
     }
     const char* next = nullptr;
-    if (qpg_kw_match(p, "start", &next) || qpg_kw_match(p, "prepare", &next)) {
+    if (qpg_kw_match(p, "prepare", &next)) {
         next = qpg_skip_ws_and_comments(next);
         if (next && qpg_kw_match(next, "transaction")) {
             return QpgTxControl::Other;
@@ -4614,7 +4613,9 @@ int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
         return 0;
     }
     QorePgsqlStatement res(this, ds->getQoreEncoding());
-    return res.exec("begin", xsink, QpgTxControl::Other);
+    // BEGIN before any statement in the transaction stays retryable on a dropped idle connection;
+    // when already in an active transaction, in_trans prevents retry in execIntern() (qore#9575)
+    return res.exec("begin", xsink);
 }
 
 QoreListNode* QorePGConnection::selectRows(const QoreString* qstr, const QoreListNode* args, ExceptionSink *xsink) {

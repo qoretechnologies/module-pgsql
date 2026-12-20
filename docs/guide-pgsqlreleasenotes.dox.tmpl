@@ -5,11 +5,11 @@
     @tableofcontents
 
     @section pgsql36 pgsql Driver Version 3.6
-    - fixed a data-integrity bug where a connection lost during \c COMMIT (or other transaction-control statements
-      such as \c ROLLBACK, \c BEGIN, and \c SAVEPOINT) could be reconnected with \c PQreset() and re-executed on the
-      new session as a no-op success; transaction-control statements are now never retried after a reconnect, and a
-      connection lost during \c COMMIT raises \c DBI:PGSQL:CONNECTION-ERROR reporting an unknown commit outcome
-      (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue 9575</a>)
+    - fixed a data-integrity bug where a connection lost during \c COMMIT (or other in-transaction control statements
+      such as \c ROLLBACK, \c SAVEPOINT, \c RELEASE, and \c PREPARE \c TRANSACTION) could be reconnected with
+      \c PQreset() and re-executed on the new session as a no-op success; those statements are now never retried after
+      a reconnect, and a connection lost during \c COMMIT raises \c DBI:PGSQL:CONNECTION-ERROR reporting an unknown
+      commit outcome (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue 9575</a>)
 
     @section pgsql35 pgsql Driver Version 3.5
     - <b>Security</b>: in a %Qore version that checks a driver's own reconnects, the driver checks every reconnect

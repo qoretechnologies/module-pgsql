@@ -45,6 +45,8 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             \mutationObserverCommitAmbiguousTest());
         addTestCase("Datasource: explicit transaction-control SQL is not retried after reconnect",
             \explicitTxControlNoRetryTest());
+        addTestCase("Datasource: idle-dropped connection reconnects transparently on implicit and explicit BEGIN",
+            \idleDropThenExecReconnectsTest());
         addTestCase("Datasource: normal commit, normal rollback, and outside-transaction reconnect stay working",
             \normalAndReconnectOutsideTxTest());
         set_return_value(main());
@@ -212,13 +214,16 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
 
     explicitTxControlNoRetryTest() {
         truncateTable();
-        # Test explicit transaction-control SQL (COMMIT, ROLLBACK, BEGIN, SAVEPOINT) on a terminated connection
-        foreach string stmt in (("COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT sp1")) {
+        # Test explicit transaction-control SQL (COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PREPARE TRANSACTION) on a
+        # terminated connection with autocommit=True (so Datasource::execRaw() does not call beginImplicitTransaction()
+        # first and QorePgsqlStatement::execIntern() directly tests qpg_classify_tx_control_sql() with in_trans=false)
+        foreach string stmt in (("COMMIT", "ROLLBACK", "SAVEPOINT sp1", "RELEASE SAVEPOINT sp1",
+                "PREPARE TRANSACTION 't9575'")) {
             Datasource ds(ds_opts);
             on_exit ds.close();
+            ds.setAutoCommit(True);
             ds.open();
             int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
-            ds.rollback();
             # connection is now idle (outside any transaction); terminate backend
             terminateBackend(pid);
 
@@ -231,6 +236,42 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             assertTrue(exists ex, sprintf("explicit %s on terminated connection must not be retried", stmt));
             assertEq("DBI:PGSQL:CONNECTION-ERROR", ex.err, stmt);
         }
+    }
+
+    idleDropThenExecReconnectsTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+
+        # 1. Establish an idle connection (non-autocommit default), then drop the backend
+        int pid1 = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.commit();
+        terminateBackend(pid1);
+
+        # First exec() after an idle drop calls beginImplicitTransaction() -> begin_transaction(); must reconnect
+        # transparently and succeed on the new session
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 20);
+        int pid2 = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.commit();
+        assertTrue(pid2 != pid1, "exec() after idle drop reconnected to a new backend");
+        assertEq((20,), readIds(), "row inserted after idle-drop reconnect persisted");
+
+        # 2. Explicit beginTransaction() after an idle drop must also reconnect transparently
+        terminateBackend(pid2);
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 21);
+        int pid3 = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.commit();
+        assertTrue(pid3 != pid2, "beginTransaction() after idle drop reconnected to a new backend");
+        assertEq((20, 21), readIds(), "row inserted after explicit beginTransaction() reconnect persisted");
+
+        # 3. Explicit BEGIN inside an active transaction after a backend drop must NOT reconnect silently
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 22);
+        terminateBackend(pid3);
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.execRaw(), "BEGIN");
+        ds.rollback();
+        assertEq((20, 21), readIds(), "uncommitted row from dropped active transaction was not persisted");
     }
 
     normalAndReconnectOutsideTxTest() {
