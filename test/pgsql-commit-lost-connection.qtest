@@ -63,6 +63,10 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             \lostTransactionThenReconnectsTest());
         addTestCase("Datasource: native COPY after a reported loss is refused, not committed on the new session",
             \nativeCopyAfterLossTest());
+        addTestCase("Datasource: a native COPY, bulk load or time zone setting that finds the loss records it",
+            \nativeFindsLossTest());
+        addTestCase("DatasourcePool: a COPY that finds the loss records it",
+            \poolNativeFindsLossTest());
         set_return_value(main());
     }
 
@@ -463,6 +467,92 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         ds.exec(sprintf("copy %s (id) from stdin", table_name), {"id": (76, 77)});
         ds.commit();
         assertEq((74, 75, 76, 77), readIds());
+    }
+
+    # a transaction that SQL started in autocommit mode (which the datasource does not know of) and that a COPY, a bulk
+    # load or a session setting finds lost: the call raises DBI:PGSQL:CONNECTION-ERROR and nothing runs on the new
+    # session until the caller ends the transaction (qore#9602)
+    private Datasource sqlBeginSession() {
+        Datasource ds(ds_opts);
+        ds.setAutoCommit(True);
+        ds.open();
+        ds.execRaw("BEGIN");
+        return ds;
+    }
+
+    private checkLossRecorded(Datasource ds, int id) {
+        # the next statement must not reconnect and run in autocommit mode
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.exec(), (insertSql(), id));
+        assertEq((), readIds(), "nothing ran on the new session");
+        ds.execRaw("ROLLBACK");
+        ds.exec(insertSql(), id + 1);
+        assertEq((id + 1,), readIds(), "the connection works after the lost transaction was ended");
+    }
+
+    nativeFindsLossTest() {
+        # a bulk load that finds the loss
+        truncateTable();
+        {
+            Datasource ds = sqlBeginSession();
+            on_exit ds.close();
+            int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+            terminateBackend(pid);
+            assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.bulkLoadBegin(), (table_name, ("id",), NOTHING));
+            checkLossRecorded(ds, 80);
+        }
+        # a COPY FROM STDIN that finds the loss
+        truncateTable();
+        {
+            Datasource ds = sqlBeginSession();
+            on_exit ds.close();
+            int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+            terminateBackend(pid);
+            assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.exec(), (sprintf("copy %s (id) from stdin", table_name),
+                {"id": (82, 83)}));
+            checkLossRecorded(ds, 84);
+        }
+        # the session time zone setting that finds the loss
+        truncateTable();
+        {
+            Datasource ds = sqlBeginSession();
+            on_exit ds.close();
+            int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+            terminateBackend(pid);
+            assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.setOption(), ("timezone", "+03:00"));
+            checkLossRecorded(ds, 86);
+        }
+        # a transaction that the datasource started: the COPY that finds the loss raises the same error
+        truncateTable();
+        {
+            Datasource ds = beginThenKill();
+            on_exit ds.close();
+            assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.bulkLoadBegin(), (table_name, ("id",), NOTHING));
+            assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.exec(), (insertSql(), 88));
+            assertEq((), readIds());
+            ds.rollback();
+            ds.exec(insertSql(), 89);
+            ds.commit();
+            assertEq((89,), readIds());
+        }
+    }
+
+    poolNativeFindsLossTest() {
+        truncateTable();
+        string app = sprintf("q9602-%d-%d", getpid(), rand() % 100000);
+        DatasourcePool dsp(ds_opts + {"options": (ds_opts.options ?? {}) + {"application-name": app, "min": "1",
+            "max": "2"}});
+        dsp.selectRow("select 1 as one");
+        dsp.commit();
+        dsp.beginTransaction();
+        terminateByApplication(app);
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \dsp.exec(), (sprintf("copy %s (id) from stdin", table_name),
+            {"id": (90, 91)}));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \dsp.exec(), (insertSql(), 92));
+        assertEq((), readIds(), "nothing ran on the new session");
+        dsp.rollback();
+        dsp.exec(insertSql(), 93);
+        dsp.commit();
+        assertEq((93,), readIds());
     }
 
     lostTransactionThenReconnectsTest() {

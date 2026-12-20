@@ -3789,6 +3789,20 @@ static bool pgsql_interrupt_query(PGconn* pc, bool flushed) {
 
 PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+    // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
+    const bool tx_before = wasInTransaction(serverInTransaction());
+    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink);
+    if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
+        // the transaction was lost with its session; nothing may run on the session that replaces it until the
+        // caller ends the transaction (a statement that resets the connection decides its own outcome, see
+        // QorePgsqlStatement::execIntern())
+        tx_lost = true;
+    }
+    return res;
+}
+
+PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
     if (!pc) {
         xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
             "close and reopen the datasource before issuing another command");
@@ -3972,7 +3986,9 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
     if (conn->transactionLost()) {
         if (tx_ctrl == QpgTxControl::Rollback) {
             // ends the lost transaction; the statement itself runs on the new session as the caller wrote it
-            conn->setTransactionLost(false);
+            if (conn->endLostTransaction(xsink)) {
+                return -1;
+            }
         } else {
             if (tx_ctrl == QpgTxControl::Commit) {
                 // the caller's commit() or COMMIT is refused and ends the lost transaction, as a failed commit does
@@ -4599,6 +4615,10 @@ int QorePGConnection::applySessionTimeZone(const QorePGTimeZoneSpec& spec, Excep
         return -1;
     }
     if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
+        // a connection lost with a transaction open is the loss of the transaction, not a time zone error (qore#9602)
+        if (raiseIfLostInTransaction(res.get(), xsink)) {
+            return -1;
+        }
         std::string err = getRedactedErrorMessage(res.get());
         size_t start = (!err.compare(0, 8, "ERROR:  ") || !err.compare(0, 8, "FATAL:  ")) ? 8 : 0;
         QoreStringNode* desc = new QoreStringNode;
@@ -4638,10 +4658,27 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
     return res.exec("commit", xsink, QpgTxControl::Commit);
 }
 
+int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
+    tx_lost = false;
+    if (!pc || PQstatus(pc) != CONNECTION_BAD) {
+        return 0;
+    }
+    if (checkReconnect(xsink)) {
+        return -1;
+    }
+    PQreset(pc);
+    if (PQstatus(pc) == CONNECTION_OK) {
+        return restoreSession(xsink);
+    }
+    return 0;
+}
+
 int QorePGConnection::rollback(ExceptionSink *xsink) {
     // the loss of a transaction is reported once, by the statement that found it; rolling it back then ends it
     // without a second error, and the idle new session needs no ROLLBACK
-    tx_lost = false;
+    if (endLostTransaction(xsink)) {
+        return -1;
+    }
     if (qpg_server_idle(pc)) {
         return 0;
     }
@@ -5305,7 +5342,9 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
     }
     ExecStatusType status = PQresultStatus(result);
     if (status != PGRES_COPY_IN) {
-        doError(result, xsink);
+        if (!raiseIfLostInTransaction(result, xsink)) {
+            doError(result, xsink);
+        }
         PQclear(result);
         return -1;
     }
@@ -5513,7 +5552,9 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
 
     ExecStatusType rc = PQresultStatus(res);
     if (rc != PGRES_COPY_IN) {
-        doError(res, xsink);
+        if (!raiseIfLostInTransaction(res, xsink)) {
+            doError(res, xsink);
+        }
         PQclear(res);
         return QoreValue();
     }

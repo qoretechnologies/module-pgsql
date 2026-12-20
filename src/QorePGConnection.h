@@ -939,8 +939,28 @@ public:
     DLLLOCAL int checkStandbyReadOnly(const PGresult* res, ExceptionSink* xsink);
 
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
+    /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
+        connection is found lost by a send and a transaction was open before it (the server's own report of the last
+        statement, or the datasource's flags), the transaction is recorded as lost (see transactionLost()), so that no
+        later statement runs in autocommit mode on the connection that is reset afterwards (qore#9602)
+    */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+
+    //! the send itself of execQuery(), which records nothing
+    DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+
+    //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
+    //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
+    /** @param res the result of the send, if any; it is not released here */
+    DLLLOCAL bool raiseIfLostInTransaction(const PGresult* res, ExceptionSink* xsink) const {
+        if (!tx_lost || !pc || PQstatus(pc) != CONNECTION_BAD) {
+            return false;
+        }
+        doLostConnectionError(true, res, xsink);
+        return true;
+    }
 
     DLLLOCAL PGresult* execCommand(const char* sql, ExceptionSink* xsink) {
         return execQuery(sql, -1, nullptr, nullptr, nullptr, nullptr, 0, xsink);
@@ -993,7 +1013,7 @@ public:
 
     //! raises DBI:PGSQL:CONNECTION-ERROR and returns -1 if a transaction was lost with its session and has not been
     //! ended: the work of a path that does not go through the statement code (native COPY) would run on the new idle
-    //! session and be committed on its own (qore#9575)
+    //! session and be committed on its own (qore#9575, qore#9602)
     DLLLOCAL int refuseIfTransactionLost(ExceptionSink* xsink) const {
         if (!tx_lost) {
             return 0;
@@ -1001,6 +1021,12 @@ public:
         doLostConnectionError(true, nullptr, xsink);
         return -1;
     }
+
+    //! ends a lost transaction at the caller's request (rollback()): if the send that found the loss did not reset the
+    //! connection (a native COPY or a session setting), it is reset now, so that the caller's next statement has a
+    //! session (qore#9602)
+    /** @return 0 for success, -1 if the sandbox refused the reconnect or the session could not be restored */
+    DLLLOCAL int endLostTransaction(ExceptionSink* xsink);
 
     //! records that the transaction was lost with its session
     DLLLOCAL void setTransactionLost(bool lost) {
