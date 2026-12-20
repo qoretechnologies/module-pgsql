@@ -587,6 +587,8 @@ protected:
     std::string session_tz_reported;
     // true if the zone was set in a transaction that has not ended yet; PostgreSQL reverts it on rollback
     bool session_tz_in_trans = false;
+    //! a transaction was lost with its session and the loss has not been ended by commit() or rollback() yet
+    bool tx_lost = false;
 
     // Dynamic extension type OIDs (discovered per-connection from pg_type)
     // 0 means the type is not available (extension not installed)
@@ -937,8 +939,28 @@ public:
     DLLLOCAL int checkStandbyReadOnly(const PGresult* res, ExceptionSink* xsink);
 
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
+    /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
+        connection is found lost by a send and a transaction was open before it (the server's own report of the last
+        statement, or the datasource's flags), the transaction is recorded as lost (see transactionLost()), so that no
+        later statement runs in autocommit mode on the connection that is reset afterwards (qore#9602)
+    */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+
+    //! the send itself of execQuery(), which records nothing
+    DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+
+    //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
+    //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
+    /** @param res the result of the send, if any; it is not released here */
+    DLLLOCAL bool raiseIfLostInTransaction(const PGresult* res, ExceptionSink* xsink) const {
+        if (!tx_lost || !pc || PQstatus(pc) != CONNECTION_BAD) {
+            return false;
+        }
+        doLostConnectionError(true, res, xsink);
+        return true;
+    }
 
     DLLLOCAL PGresult* execCommand(const char* sql, ExceptionSink* xsink) {
         return execQuery(sql, -1, nullptr, nullptr, nullptr, nullptr, 0, xsink);
@@ -952,8 +974,63 @@ public:
         return ds;
     }
 
-    DLLLOCAL bool wasInTransaction() const {
-        return ds->activeTransaction();
+    //! returns true if the caller has started a transaction on the datasource
+    /** Three sources are combined, as none of them covers every case alone:
+        - Datasource::activeTransaction(): a statement has run in the transaction;
+        - Datasource::isInTransaction(): set by beginTransaction() (explicit BEGIN) before any statement has run, and
+          by an SQLStatement that holds the connection;
+        - @a server_tx: the server's own report (see serverInTransaction()) as of the previous statement, which also
+          covers a BEGIN that the driver sent for the first statement of an implicit transaction and BEGIN or
+          START TRANSACTION sent as SQL in autocommit mode (qore#9575)
+
+        @param server_tx the result of serverInTransaction() read before the statement was sent: libpq reports an
+        unknown state once the connection is lost
+    */
+    DLLLOCAL bool wasInTransaction(bool server_tx) const {
+        return server_tx || ds->activeTransaction() || ds->isInTransaction();
+    }
+
+    //! returns true if the server had a transaction open (also a failed one) when the last statement ended
+    /** libpq keeps the status from the server's last ReadyForQuery, so this must be read before a statement is sent:
+        after the connection is lost, PQtransactionStatus() returns PQTRANS_UNKNOWN
+    */
+    DLLLOCAL bool serverInTransaction() const {
+        if (!pc) {
+            return false;
+        }
+        PGTransactionStatusType st = PQtransactionStatus(pc);
+        return st == PQTRANS_INTRANS || st == PQTRANS_INERROR;
+    }
+
+    //! returns true if a transaction that the caller started was lost with its session and the loss has been reported
+    /** until the caller ends the transaction with commit() or rollback(), every statement and commit() raises
+        DBI:PGSQL:CONNECTION-ERROR: the new session must never run work of the lost transaction in autocommit mode
+        (qore#9575)
+    */
+    DLLLOCAL bool transactionLost() const {
+        return tx_lost;
+    }
+
+    //! raises DBI:PGSQL:CONNECTION-ERROR and returns -1 if a transaction was lost with its session and has not been
+    //! ended: the work of a path that does not go through the statement code (native COPY) would run on the new idle
+    //! session and be committed on its own (qore#9575, qore#9602)
+    DLLLOCAL int refuseIfTransactionLost(ExceptionSink* xsink) const {
+        if (!tx_lost) {
+            return 0;
+        }
+        doLostConnectionError(true, nullptr, xsink);
+        return -1;
+    }
+
+    //! ends a lost transaction at the caller's request (rollback()): if the send that found the loss did not reset the
+    //! connection (a native COPY or a session setting), it is reset now, so that the caller's next statement has a
+    //! session (qore#9602)
+    /** @return 0 for success, -1 if the sandbox refused the reconnect or the session could not be restored */
+    DLLLOCAL int endLostTransaction(ExceptionSink* xsink);
+
+    //! records that the transaction was lost with its session
+    DLLLOCAL void setTransactionLost(bool lost) {
+        tx_lost = lost;
     }
 
     //! returns the exception argument for a result: its SQLSTATE and its primary message, with the connection's
@@ -961,6 +1038,7 @@ public:
     DLLLOCAL QoreHashNode* getExceptionArg(const PGresult *res, ExceptionSink *xsink) const;
 
     DLLLOCAL void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink) const;
+    DLLLOCAL void doLostCommitError(const PGresult *res, ExceptionSink* xsink) const;
 
     //! Checks a reconnect that the driver makes itself (PQreset()) against the sandbox before it is made
     /** libpq reconnects without Datasource::open(), which checks a connection against the sandbox; the reconnect is
@@ -1063,6 +1141,15 @@ public:
     }
 };
 
+//! Transaction-control classification for statement execution (qore#9575)
+enum class QpgTxControl : unsigned char {
+    None = 0,
+    Commit,
+    //! a ROLLBACK that ends the whole transaction (not ROLLBACK TO SAVEPOINT or ROLLBACK PREPARED)
+    Rollback,
+    Other,
+};
+
 class QorePgsqlStatement {
 protected:
     DLLLOCAL static qore_pg_data_map_t data_map;
@@ -1093,7 +1180,7 @@ protected:
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
-    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink);
+    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
@@ -1107,7 +1194,7 @@ public:
     DLLLOCAL int exec(const QoreString *str, const QoreListNode *args, ExceptionSink *xsink);
 
     // returns 0 for OK, -1 for error
-    DLLLOCAL int exec(const char* cmd, ExceptionSink* xsink);
+    DLLLOCAL int exec(const char* cmd, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
 
     DLLLOCAL void setupColumns(QoreHashNode& h, strvec_t& cvec, int num_columns);
     DLLLOCAL QoreHashNode* getOutputHash(ExceptionSink* xsink, bool cols = false, int* start = 0, int maxrows = -1);
