@@ -587,6 +587,8 @@ protected:
     std::string session_tz_reported;
     // true if the zone was set in a transaction that has not ended yet; PostgreSQL reverts it on rollback
     bool session_tz_in_trans = false;
+    //! a transaction was lost with its session and the loss has not been ended by commit() or rollback() yet
+    bool tx_lost = false;
 
     // Dynamic extension type OIDs (discovered per-connection from pg_type)
     // 0 means the type is not available (extension not installed)
@@ -952,8 +954,46 @@ public:
         return ds;
     }
 
-    DLLLOCAL bool wasInTransaction() const {
-        return ds->activeTransaction();
+    //! returns true if the caller has started a transaction on the datasource
+    /** Three sources are combined, as none of them covers every case alone:
+        - Datasource::activeTransaction(): a statement has run in the transaction;
+        - Datasource::isInTransaction(): set by beginTransaction() (explicit BEGIN) before any statement has run, and
+          by an SQLStatement that holds the connection;
+        - @a server_tx: the server's own report (see serverInTransaction()) as of the previous statement, which also
+          covers a BEGIN that the driver sent for the first statement of an implicit transaction and BEGIN or
+          START TRANSACTION sent as SQL in autocommit mode (qore#9575)
+
+        @param server_tx the result of serverInTransaction() read before the statement was sent: libpq reports an
+        unknown state once the connection is lost
+    */
+    DLLLOCAL bool wasInTransaction(bool server_tx) const {
+        return server_tx || ds->activeTransaction() || ds->isInTransaction();
+    }
+
+    //! returns true if the server had a transaction open (also a failed one) when the last statement ended
+    /** libpq keeps the status from the server's last ReadyForQuery, so this must be read before a statement is sent:
+        after the connection is lost, PQtransactionStatus() returns PQTRANS_UNKNOWN
+    */
+    DLLLOCAL bool serverInTransaction() const {
+        if (!pc) {
+            return false;
+        }
+        PGTransactionStatusType st = PQtransactionStatus(pc);
+        return st == PQTRANS_INTRANS || st == PQTRANS_INERROR;
+    }
+
+    //! returns true if a transaction that the caller started was lost with its session and the loss has been reported
+    /** until the caller ends the transaction with commit() or rollback(), every statement and commit() raises
+        DBI:PGSQL:CONNECTION-ERROR: the new session must never run work of the lost transaction in autocommit mode
+        (qore#9575)
+    */
+    DLLLOCAL bool transactionLost() const {
+        return tx_lost;
+    }
+
+    //! records that the transaction was lost with its session
+    DLLLOCAL void setTransactionLost(bool lost) {
+        tx_lost = lost;
     }
 
     //! returns the exception argument for a result: its SQLSTATE and its primary message, with the connection's
@@ -1068,6 +1108,8 @@ public:
 enum class QpgTxControl : unsigned char {
     None = 0,
     Commit,
+    //! a ROLLBACK that ends the whole transaction (not ROLLBACK TO SAVEPOINT or ROLLBACK PREPARED)
+    Rollback,
     Other,
 };
 

@@ -3928,11 +3928,23 @@ static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
     if (qpg_kw_match(p, "commit") || qpg_kw_match(p, "end")) {
         return QpgTxControl::Commit;
     }
-    if (qpg_kw_match(p, "rollback") || qpg_kw_match(p, "abort")
-            || qpg_kw_match(p, "savepoint") || qpg_kw_match(p, "release")) {
+    const char* next = nullptr;
+    if (qpg_kw_match(p, "rollback", &next) || qpg_kw_match(p, "abort", &next)) {
+        // ROLLBACK [WORK | TRANSACTION] ends the transaction; ROLLBACK TO SAVEPOINT and ROLLBACK PREPARED do not
+        next = qpg_skip_ws_and_comments(next);
+        const char* after = nullptr;
+        if (next && (qpg_kw_match(next, "work", &after) || qpg_kw_match(next, "transaction", &after))) {
+            next = qpg_skip_ws_and_comments(after);
+        }
+        if (next && (qpg_kw_match(next, "to") || qpg_kw_match(next, "prepared"))) {
+            return QpgTxControl::Other;
+        }
+        return QpgTxControl::Rollback;
+    }
+    if (qpg_kw_match(p, "savepoint") || qpg_kw_match(p, "release")) {
         return QpgTxControl::Other;
     }
-    const char* next = nullptr;
+    next = nullptr;
     if (qpg_kw_match(p, "prepare", &next)) {
         next = qpg_skip_ws_and_comments(next);
         if (next && qpg_kw_match(next, "transaction")) {
@@ -3954,6 +3966,25 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
     if (qore_check_cancel(xsink)) {
         return -1;
     }
+
+    // a transaction that was lost with its session has been reported; the new session is idle, so nothing may run on
+    // it until the caller ends the lost transaction: a statement would be committed on its own (qore#9575)
+    if (conn->transactionLost()) {
+        if (tx_ctrl == QpgTxControl::Rollback) {
+            // ends the lost transaction; the statement itself runs on the new session as the caller wrote it
+            conn->setTransactionLost(false);
+        } else {
+            if (tx_ctrl == QpgTxControl::Commit) {
+                // the caller's commit() or COMMIT is refused and ends the lost transaction, as a failed commit does
+                conn->setTransactionLost(false);
+            }
+            conn->doLostConnectionError(true, nullptr, xsink);
+            return -1;
+        }
+    }
+
+    // the server's report of an open transaction is read now: it is unknown once the connection is lost
+    const bool server_tx = conn->serverInTransaction();
 
     res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
     if (*xsink) {
@@ -3979,9 +4010,9 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
         if (cs == CONNECTION_BAD) {
             lost_connection = true;
             // first check if a transaction was in progress or if this is a transaction-control statement:
-            // transaction-control statements (commit/rollback/begin/savepoint) must never be re-executed on a
+            // transaction-control statements (commit/rollback/savepoint) must never be re-executed on a
             // new session after PQreset() (qore#9575)
-            bool in_trans = conn->wasInTransaction();
+            bool in_trans = conn->wasInTransaction(server_tx);
             bool no_retry = in_trans || tx_ctrl != QpgTxControl::None;
             if (no_retry) {
                 if (tx_ctrl == QpgTxControl::Commit) {
@@ -3989,6 +4020,10 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
                 } else {
                     conn->doLostConnectionError(true, res, xsink);
                 }
+                // the new session is idle: later statements of the lost transaction must raise until the caller ends
+                // it; a commit or rollback that was lost has ended it
+                conn->setTransactionLost(in_trans && tx_ctrl != QpgTxControl::Commit
+                    && tx_ctrl != QpgTxControl::Rollback);
             }
 
             printd(5, "QorePgsqlStatement::execIntern() this: %p connection to server lost (transaction status: %d, "
@@ -4589,6 +4624,13 @@ static bool qpg_server_idle(PGconn* pc) {
 }
 
 int QorePGConnection::commit(ExceptionSink *xsink) {
+    if (tx_lost) {
+        // the transaction was lost with its session and the loss has been reported; its statements are gone, and the
+        // new session is idle, which must not look like a commit that succeeded (qore#9575)
+        tx_lost = false;
+        doLostConnectionError(true, nullptr, xsink);
+        return -1;
+    }
     if (qpg_server_idle(pc)) {
         return 0;
     }
@@ -4597,11 +4639,14 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
 }
 
 int QorePGConnection::rollback(ExceptionSink *xsink) {
+    // the loss of a transaction is reported once, by the statement that found it; rolling it back then ends it
+    // without a second error, and the idle new session needs no ROLLBACK
+    tx_lost = false;
     if (qpg_server_idle(pc)) {
         return 0;
     }
     QorePgsqlStatement res(this, ds->getQoreEncoding());
-    return res.exec("rollback", xsink, QpgTxControl::Other);
+    return res.exec("rollback", xsink, QpgTxControl::Rollback);
 }
 
 int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
@@ -5671,8 +5716,9 @@ int QorePGConnection::checkStandbyReadOnly(const PGresult* res, ExceptionSink* x
         "reconnecting\n", this);
     // the transaction ends with the session, as when the connection is lost in a transaction: the caller is told
     // so, and restarts it on the new connection
-    if (ds->activeTransaction()) {
+    if (wasInTransaction(serverInTransaction())) {
         doLostConnectionError(true, res, xsink);
+        tx_lost = true;
     }
     // the sandbox must allow the reconnect; when it is refused, no connection is made, and the connection is aborted
     // when the driver call ends
