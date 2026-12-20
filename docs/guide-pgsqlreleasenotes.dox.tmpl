@@ -14,9 +14,11 @@
       connection is lost after \c BEGIN (from Datasource::beginTransaction(), from the first statement of an implicit
       transaction, or sent as SQL) and before the first statement, or between two statements, the statement that finds
       the loss raises \c DBI:PGSQL:CONNECTION-ERROR, and so does every statement and Datasource::commit() after it,
-      until Datasource::rollback() ends the lost transaction without a second error; only a connection with no
-      transaction started reconnects and retries transparently
-      (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue 9575</a>)
+      until Datasource::rollback() ends the lost transaction without a second error, and a native bulk load
+      (Datasource::bulkLoadBegin()) and \c COPY \c FROM \c STDIN are refused in the same way; only a connection
+      with no transaction started reconnects and retries transparently
+      (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue 9575</a>, <a
+      href="https://github.com/qoretechnologies/qore/issues/9602">qore issue 9602</a>)
 
     @section pgsql35 pgsql Driver Version 3.5
     - <b>Security</b>: in a %Qore version that checks a driver's own reconnects, the driver checks every reconnect

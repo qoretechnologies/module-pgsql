@@ -5246,6 +5246,10 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         xsink->raiseException("DBI:PGSQL:COPY-ERROR", "native COPY is already active");
         return -1;
     }
+    // a lost transaction is ended by the caller first: the COPY would run on the new session and be committed (#9575)
+    if (refuseIfTransactionLost(xsink)) {
+        return -1;
+    }
 
     bool stream_bounds = true;
     if (options) {
@@ -5443,6 +5447,10 @@ int QorePGConnection::bulkLoadEnd(bool success, ExceptionSink* xsink) {
 #endif
 
 QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreListNode* args, ExceptionSink* xsink) {
+    // a lost transaction is ended by the caller first: the COPY would run on the new session and be committed (#9575)
+    if (refuseIfTransactionLost(xsink)) {
+        return QoreValue();
+    }
     if (!args || args->empty()) {
         xsink->raiseException("DBI:PGSQL:COPY-ERROR", "COPY FROM STDIN requires a hash-of-lists argument "
             "with the data to copy");

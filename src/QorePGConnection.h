@@ -991,6 +991,17 @@ public:
         return tx_lost;
     }
 
+    //! raises DBI:PGSQL:CONNECTION-ERROR and returns -1 if a transaction was lost with its session and has not been
+    //! ended: the work of a path that does not go through the statement code (native COPY) would run on the new idle
+    //! session and be committed on its own (qore#9575)
+    DLLLOCAL int refuseIfTransactionLost(ExceptionSink* xsink) const {
+        if (!tx_lost) {
+            return 0;
+        }
+        doLostConnectionError(true, nullptr, xsink);
+        return -1;
+    }
+
     //! records that the transaction was lost with its session
     DLLLOCAL void setTransactionLost(bool lost) {
         tx_lost = lost;

@@ -61,6 +61,8 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             \poolBeginKilledBeforeFirstStatementTest());
         addTestCase("Datasource: a lost transaction ended by rollback() leaves a connection that works",
             \lostTransactionThenReconnectsTest());
+        addTestCase("Datasource: native COPY after a reported loss is refused, not committed on the new session",
+            \nativeCopyAfterLossTest());
         set_return_value(main());
     }
 
@@ -434,6 +436,33 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         dsp.exec(insertSql(), 52);
         dsp.commit();
         assertEq((52,), readIds(), "the pool works after the lost transaction was ended");
+    }
+
+    nativeCopyAfterLossTest() {
+        truncateTable();
+        # the paths of the native COPY do not run through the statement code: neither may run on the new session
+        # while the lost transaction is not ended, as it would be committed on its own
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.commit();
+        ds.exec(insertSql(), 70);
+        terminateBackend(pid);
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.exec(), (insertSql(), 71));
+
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.bulkLoadBegin(), (table_name, ("id",), NOTHING));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.exec(), (sprintf("copy %s (id) from stdin", table_name),
+            {"id": (72, 73)}));
+        assertEq((), readIds(), "no COPY of the lost transaction ran on the new session");
+
+        # the caller ends the lost transaction; the connection then does native COPY as usual
+        ds.rollback();
+        ds.bulkLoadBegin(table_name, ("id",), NOTHING);
+        ds.bulkLoadRows({"id": (74, 75)});
+        ds.bulkLoadEnd(True);
+        ds.exec(sprintf("copy %s (id) from stdin", table_name), {"id": (76, 77)});
+        ds.commit();
+        assertEq((74, 75, 76, 77), readIds());
     }
 
     lostTransactionThenReconnectsTest() {
