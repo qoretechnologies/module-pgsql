@@ -961,6 +961,7 @@ public:
     DLLLOCAL QoreHashNode* getExceptionArg(const PGresult *res, ExceptionSink *xsink) const;
 
     DLLLOCAL void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink) const;
+    DLLLOCAL void doLostCommitError(const PGresult *res, ExceptionSink* xsink) const;
 
     //! Checks a reconnect that the driver makes itself (PQreset()) against the sandbox before it is made
     /** libpq reconnects without Datasource::open(), which checks a connection against the sandbox; the reconnect is
@@ -1063,6 +1064,13 @@ public:
     }
 };
 
+//! Transaction-control classification for statement execution (qore#9575)
+enum class QpgTxControl : unsigned char {
+    None = 0,
+    Commit,
+    Other,
+};
+
 class QorePgsqlStatement {
 protected:
     DLLLOCAL static qore_pg_data_map_t data_map;
@@ -1093,7 +1101,7 @@ protected:
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
-    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink);
+    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
@@ -1107,7 +1115,7 @@ public:
     DLLLOCAL int exec(const QoreString *str, const QoreListNode *args, ExceptionSink *xsink);
 
     // returns 0 for OK, -1 for error
-    DLLLOCAL int exec(const char* cmd, ExceptionSink* xsink);
+    DLLLOCAL int exec(const char* cmd, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
 
     DLLLOCAL void setupColumns(QoreHashNode& h, strvec_t& cvec, int num_columns);
     DLLLOCAL QoreHashNode* getOutputHash(ExceptionSink* xsink, bool cols = false, int* start = 0, int maxrows = -1);

@@ -3869,9 +3869,87 @@ PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* t
 #endif
 }
 
-int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
+// skip leading ASCII whitespace and SQL comments (-- ... \n and /* ... */), then classify transaction-control SQL
+// statements that must never be silently re-executed on a new session after PQreset() (qore#9575)
+static const char* qpg_skip_ws_and_comments(const char* p) {
+    while (p && *p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '\f' || *p == '\v') {
+            ++p;
+            continue;
+        }
+        if (p[0] == '-' && p[1] == '-') {
+            p += 2;
+            while (*p && *p != '\n') {
+                ++p;
+            }
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            int depth = 1;
+            while (*p && depth > 0) {
+                if (p[0] == '/' && p[1] == '*') {
+                    ++depth;
+                    p += 2;
+                } else if (p[0] == '*' && p[1] == '/') {
+                    --depth;
+                    p += 2;
+                } else {
+                    ++p;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+static bool qpg_kw_match(const char* p, const char* kw, const char** after = nullptr) {
+    size_t len = strlen(kw);
+    if (strncasecmp(p, kw, len) != 0) {
+        return false;
+    }
+    unsigned char next = static_cast<unsigned char>(p[len]);
+    if (isalnum(next) || next == '_') {
+        return false;
+    }
+    if (after) {
+        *after = p + len;
+    }
+    return true;
+}
+
+static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
+    const char* p = qpg_skip_ws_and_comments(sql);
+    if (!p || !*p) {
+        return QpgTxControl::None;
+    }
+    if (qpg_kw_match(p, "commit") || qpg_kw_match(p, "end")) {
+        return QpgTxControl::Commit;
+    }
+    if (qpg_kw_match(p, "rollback") || qpg_kw_match(p, "abort")
+            || qpg_kw_match(p, "begin") || qpg_kw_match(p, "savepoint")
+            || qpg_kw_match(p, "release")) {
+        return QpgTxControl::Other;
+    }
+    const char* next = nullptr;
+    if (qpg_kw_match(p, "start", &next) || qpg_kw_match(p, "prepare", &next)) {
+        next = qpg_skip_ws_and_comments(next);
+        if (next && qpg_kw_match(next, "transaction")) {
+            return QpgTxControl::Other;
+        }
+    }
+    return QpgTxControl::None;
+}
+
+int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl) {
     assert(!res);
     //printd(5, "QorePgsqlStatement::execIntern() this: %p sql: %s nParams: %d\n", this, sql, nParams);
+
+    if (tx_ctrl == QpgTxControl::None) {
+        tx_ctrl = qpg_classify_tx_control_sql(sql);
+    }
 
     // Check for interrupt before query execution
     if (qore_check_cancel(xsink)) {
@@ -3901,14 +3979,21 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
         // try to reestablish the connection
         if (cs == CONNECTION_BAD) {
             lost_connection = true;
-            // first check if a transaction was in progress
+            // first check if a transaction was in progress or if this is a transaction-control statement:
+            // transaction-control statements (commit/rollback/begin/savepoint) must never be re-executed on a
+            // new session after PQreset() (qore#9575)
             bool in_trans = conn->wasInTransaction();
-            if (in_trans) {
-                conn->doLostConnectionError(true, res, xsink);
+            bool no_retry = in_trans || tx_ctrl != QpgTxControl::None;
+            if (no_retry) {
+                if (tx_ctrl == QpgTxControl::Commit) {
+                    conn->doLostCommitError(res, xsink);
+                } else {
+                    conn->doLostConnectionError(true, res, xsink);
+                }
             }
 
-            printd(5, "QorePgsqlStatement::execIntern() this: %p connection to server lost (transaction status: %d); "
-                "trying to reconnect; current sql: %s\n", this, in_trans, sql);
+            printd(5, "QorePgsqlStatement::execIntern() this: %p connection to server lost (transaction status: %d, "
+                "tx_ctrl: %d); trying to reconnect; current sql: %s\n", this, in_trans, (int)tx_ctrl, sql);
 
             // Check for interrupt before reconnection attempt
             if (qore_check_cancel(xsink)) {
@@ -3933,8 +4018,8 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink) {
                 return -1;
             }
 
-            // only execute again if the connection was not aborted while in a transaction
-            if (!in_trans) {
+            // only execute again if the connection was not aborted while in a transaction or on transaction control
+            if (!no_retry) {
                 // Check for interrupt before re-executing query
                 if (qore_check_cancel(xsink)) {
                     PQclear(res);
@@ -3976,9 +4061,9 @@ int QorePgsqlStatement::exec(const QoreString* str, const QoreListNode* args, Ex
     return execIntern(qstr->c_str(), xsink);
 }
 
-int QorePgsqlStatement::exec(const char* cmd, ExceptionSink *xsink) {
+int QorePgsqlStatement::exec(const char* cmd, ExceptionSink *xsink, QpgTxControl tx_ctrl) {
     assert(!nParams && !paramTypes && !paramValues && !paramLengths && !paramFormats);
-    return execIntern(cmd, xsink);
+    return execIntern(cmd, xsink, tx_ctrl);
 }
 
 // filter out notices that are not errors
@@ -4509,7 +4594,7 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
         return 0;
     }
     QorePgsqlStatement res(this, ds->getQoreEncoding());
-    return res.exec("commit", xsink);
+    return res.exec("commit", xsink, QpgTxControl::Commit);
 }
 
 int QorePGConnection::rollback(ExceptionSink *xsink) {
@@ -4517,7 +4602,7 @@ int QorePGConnection::rollback(ExceptionSink *xsink) {
         return 0;
     }
     QorePgsqlStatement res(this, ds->getQoreEncoding());
-    return res.exec("rollback", xsink);
+    return res.exec("rollback", xsink, QpgTxControl::Other);
 }
 
 int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
@@ -4529,7 +4614,7 @@ int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
         return 0;
     }
     QorePgsqlStatement res(this, ds->getQoreEncoding());
-    return res.exec("begin", xsink);
+    return res.exec("begin", xsink, QpgTxControl::Other);
 }
 
 QoreListNode* QorePGConnection::selectRows(const QoreString* qstr, const QoreListNode* args, ExceptionSink *xsink) {
@@ -5654,6 +5739,12 @@ void QorePGConnection::doLostConnectionError(bool in_trans, const PGresult* res,
     xsink->raiseExceptionArg("DBI:PGSQL:CONNECTION-ERROR", arg, in_trans
         ? "connection to PostgreSQL database server lost while in a transaction; transaction has been lost"
         : "connection to PostgreSQL database server lost while not in a transaction");
+}
+
+void QorePGConnection::doLostCommitError(const PGresult* res, ExceptionSink* xsink) const {
+    const QoreHashNode* arg = getExceptionArg(res, xsink);
+    xsink->raiseExceptionArg("DBI:PGSQL:CONNECTION-ERROR", arg,
+        "connection to PostgreSQL database server lost during commit; transaction commit outcome is unknown");
 }
 
 int QorePgsqlPreparedStatement::prepare(const QoreString& n_sql, const QoreListNode* args, bool n_parse,

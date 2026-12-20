@@ -1,0 +1,261 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# Regression test for qore#9575: a connection lost during commit() (or rollback(), or explicit transaction-control SQL)
+# must never be silently re-executed on a new session after PQreset() and reported as a successful commit.
+# Uses an isolated table per run on the host PostgreSQL database configured by QORE_DB_CONNSTR_PGSQL (never prints
+# connection strings or credentials).
+
+%modern
+%requires QUnit
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+%exec-class PgsqlCommitLostConnectionTest
+
+class PgsqlCommitLostConnectionTest inherits QUnit::Test {
+    private {
+        hash<auto> ds_opts;
+        string schema_name;
+        string table_name;
+    }
+
+    constructor() : Test("PgsqlCommitLostConnectionTest", "1.0", \ARGV) {
+        *string cs = ENV.QORE_DB_CONNSTR_PGSQL ?? shift ARGV;
+        if (!cs) {
+            stderr.printf("QORE_DB_CONNSTR_PGSQL not set; skipping PostgreSQL lost-commit tests\n");
+            return;
+        }
+        ds_opts = parse_datasource(cs);
+        if (!ds_opts.host) {
+            ds_opts.host = "127.0.0.1";
+        }
+        schema_name = sprintf("qore_test_9575_%d_%d", getpid(), rand() % 100000);
+        table_name = schema_name + ".commit_lost_test";
+
+        addTestCase("Datasource: killed backend before commit() raises error and does not report success",
+            \datasourceKilledBeforeCommitTest());
+        addTestCase("DatasourcePool: killed backend before commit() raises error and does not report success",
+            \datasourcePoolKilledBeforeCommitTest());
+        addTestCase("Datasource: killed backend before rollback() raises error",
+            \datasourceKilledBeforeRollbackTest());
+        addTestCase("DatasourcePool: killed backend before rollback() raises error",
+            \datasourcePoolKilledBeforeRollbackTest());
+        addTestCase("Datasource: SqlMutationDeclaration records COMMIT_AMBIGUOUS on lost commit",
+            \mutationObserverCommitAmbiguousTest());
+        addTestCase("Datasource: explicit transaction-control SQL is not retried after reconnect",
+            \explicitTxControlNoRetryTest());
+        addTestCase("Datasource: normal commit, normal rollback, and outside-transaction reconnect stay working",
+            \normalAndReconnectOutsideTxTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        Datasource admin(ds_opts);
+        on_exit admin.close();
+        admin.execRaw(sprintf("create schema %s", schema_name));
+        admin.execRaw(sprintf("create table %s (id int not null)", table_name));
+        admin.commit();
+    }
+
+    globalTearDown() {
+        Datasource admin(ds_opts);
+        on_exit admin.close();
+        try {
+            admin.execRaw(sprintf("drop schema if exists %s cascade", schema_name));
+            admin.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            try { admin.rollback(); } catch () {}
+        }
+    }
+
+    private truncateTable() {
+        Datasource admin(ds_opts);
+        on_exit admin.close();
+        admin.execRaw(sprintf("truncate %s", table_name));
+        admin.commit();
+    }
+
+    private list<int> readIds() {
+        Datasource admin(ds_opts);
+        on_exit admin.close();
+        *list<auto> ids = admin.select(sprintf("select id from %s order by id", table_name)).id;
+        admin.commit();
+        return ids ?? ();
+    }
+
+    private terminateBackend(int pid) {
+        Datasource killer(ds_opts);
+        on_exit killer.close();
+        auto res = killer.selectRow("select pg_terminate_backend(%v, 5000) as t", pid);
+        killer.commit();
+        assertTrue(res.t, "pg_terminate_backend terminated the backend");
+    }
+
+    datasourceKilledBeforeCommitTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 1);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        terminateBackend(pid);
+
+        *hash<ExceptionInfo> commit_ex;
+        try {
+            ds.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            commit_ex = ex;
+        }
+        assertTrue(exists commit_ex, "Datasource::commit() must raise on lost connection");
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", commit_ex.err);
+        assertRegex("unknown|lost", commit_ex.desc.lwr());
+        assertEq((), readIds(), "row must not be committed");
+        assertFalse(ds.currentThreadInTransaction(), "transaction state cleared after failed commit");
+    }
+
+    datasourcePoolKilledBeforeCommitTest() {
+        truncateTable();
+        DatasourcePool dsp(ds_opts + {"min": 1, "max": 2});
+        dsp.beginTransaction();
+        dsp.exec(sprintf("insert into %s values (%%v)", table_name), 2);
+        int pid = dsp.selectRow("select pg_backend_pid() as pid").pid;
+        terminateBackend(pid);
+
+        *hash<ExceptionInfo> commit_ex;
+        try {
+            dsp.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            commit_ex = ex;
+        }
+        assertTrue(exists commit_ex, "DatasourcePool::commit() must raise on lost connection");
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", commit_ex.err);
+        assertRegex("unknown|lost", commit_ex.desc.lwr());
+        assertEq((), readIds(), "row must not be committed");
+        assertFalse(dsp.currentThreadInTransaction(), "pool transaction state cleared after failed commit");
+    }
+
+    datasourceKilledBeforeRollbackTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 3);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        terminateBackend(pid);
+
+        *hash<ExceptionInfo> rb_ex;
+        try {
+            ds.rollback();
+        } catch (hash<ExceptionInfo> ex) {
+            rb_ex = ex;
+        }
+        assertTrue(exists rb_ex, "Datasource::rollback() must raise on lost connection");
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", rb_ex.err);
+        assertEq((), readIds(), "row must not be committed");
+        assertFalse(ds.currentThreadInTransaction(), "transaction state cleared after failed rollback");
+    }
+
+    datasourcePoolKilledBeforeRollbackTest() {
+        truncateTable();
+        DatasourcePool dsp(ds_opts + {"min": 1, "max": 2});
+        dsp.beginTransaction();
+        dsp.exec(sprintf("insert into %s values (%%v)", table_name), 4);
+        int pid = dsp.selectRow("select pg_backend_pid() as pid").pid;
+        terminateBackend(pid);
+
+        *hash<ExceptionInfo> rb_ex;
+        try {
+            dsp.rollback();
+        } catch (hash<ExceptionInfo> ex) {
+            rb_ex = ex;
+        }
+        assertTrue(exists rb_ex, "DatasourcePool::rollback() must raise on lost connection");
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", rb_ex.err);
+        assertEq((), readIds(), "row must not be committed");
+        assertFalse(dsp.currentThreadInTransaction(), "pool transaction state cleared after failed rollback");
+    }
+
+    mutationObserverCommitAmbiguousTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit {
+            ds.clearMutationObserver();
+            ds.close();
+        }
+        list<hash<SqlMutationEventInfo>> events();
+        ds.setMutationObserver(sub (hash<SqlMutationEventInfo> ev) {
+            push events, ev;
+        }, SQL_MUTATION_MASK_ALL);
+
+        SqlMutationDeclaration decl(ds, <SqlMutationInfo>{
+            "op_id": "test-9575-commit",
+            "path_id": table_name + ".insert",
+            "op_code": 1,
+            "effect": SQL_MUTATION_EFFECT_MAY_GROW,
+            "max_growth_bytes": 4096,
+        });
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 5);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        terminateBackend(pid);
+
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.commit());
+        list<hash<SqlMutationEventInfo>> commit_events =
+            (select events, $1.stmt_class == SQL_STMT_CLASS_COMMIT);
+        assertEq(1, commit_events.size(), "one commit mutation event recorded");
+        assertEq(SQL_MUTATION_OUTCOME_COMMIT_AMBIGUOUS, commit_events[0].outcome,
+            "lost commit must be classified as SQL_MUTATION_OUTCOME_COMMIT_AMBIGUOUS");
+        assertFalse(commit_events[0].replay_safe);
+        assertEq((), readIds());
+    }
+
+    explicitTxControlNoRetryTest() {
+        truncateTable();
+        # Test explicit transaction-control SQL (COMMIT, ROLLBACK, BEGIN, SAVEPOINT) on a terminated connection
+        foreach string stmt in (("COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT sp1")) {
+            Datasource ds(ds_opts);
+            on_exit ds.close();
+            ds.open();
+            int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+            ds.rollback();
+            # connection is now idle (outside any transaction); terminate backend
+            terminateBackend(pid);
+
+            *hash<ExceptionInfo> ex;
+            try {
+                ds.execRaw(stmt);
+            } catch (hash<ExceptionInfo> e) {
+                ex = e;
+            }
+            assertTrue(exists ex, sprintf("explicit %s on terminated connection must not be retried", stmt));
+            assertEq("DBI:PGSQL:CONNECTION-ERROR", ex.err, stmt);
+        }
+    }
+
+    normalAndReconnectOutsideTxTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+
+        # Normal commit
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 10);
+        ds.commit();
+        assertEq((10,), readIds(), "normal commit persists row");
+
+        # Normal rollback
+        ds.beginTransaction();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 11);
+        ds.rollback();
+        assertEq((10,), readIds(), "normal rollback discards row");
+
+        # Outside-transaction plain statement reconnect + retry stays working
+        int pid1 = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.rollback();
+        terminateBackend(pid1);
+        int pid2 = ds.selectRow("select pg_backend_pid() as pid").pid;
+        ds.rollback();
+        assertTrue(pid2 != pid1, "outside-transaction SELECT reconnected to a new backend");
+    }
+}
