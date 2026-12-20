@@ -6,18 +6,20 @@
 %requires pgsql
 %exec-class TransactionEndTest
 
-# Ending a transaction that the server never started sends nothing to the server: PostgreSQL refuses COMMIT and
-# ROLLBACK outside a transaction with a warning that it writes to its log.  A select through an SQLStatement takes the
-# datasource's transaction lock without starting a transaction on the server.  The statements a connection sends are
-# observed from a second connection in pg_stat_activity, which shows the last statement that each backend started.
+# With autocommit off, SQLStatement starts an implicit transaction even for SELECT. Datasource::select()
+# leaves an idle server idle, so sending COMMIT or ROLLBACK then would cause a PostgreSQL warning.
+# A second connection observes the backend state and last statement in pg_stat_activity.
 class TransactionEndTest inherits Test {
     private {
         int serial;
     }
 
-    constructor() : Test("PostgreSQL COMMIT and ROLLBACK without a server transaction", "1.0", \ARGV) {
-        addTestCase("a rollback after a statement select sends nothing", \rollbackIdle());
-        addTestCase("a commit after a statement select sends nothing", \commitIdle());
+    constructor() : Test("PostgreSQL COMMIT and ROLLBACK", "1.0", \ARGV) {
+        addTestCase("rollback ends a statement select transaction", sub () { statementEnd(False); });
+        addTestCase("commit ends a statement select transaction", sub () { statementEnd(True); });
+        addTestCase("Datasource::select leaves the server idle", \directSelect());
+        addTestCase("rollback skips an already ended transaction", sub () { idleEnd(False); });
+        addTestCase("commit skips an already ended transaction", sub () { idleEnd(True); });
         addTestCase("a rollback of an open transaction is sent and undoes its work", \rollbackOpen());
         addTestCase("a commit of an open transaction is sent and keeps its work", \commitOpen());
         addTestCase("a rollback of a failed transaction is sent and ends it", \rollbackFailed());
@@ -42,51 +44,74 @@ class TransactionEndTest inherits Test {
         return row;
     }
 
-    # selects through an SQLStatement, which takes the transaction lock without a server transaction
-    private string statementSelect(Datasource ds) {
-        string sql = sprintf("select 'transaction-end-marker-%d-%d' as marker", getpid(), ++serial);
-        SQLStatement stmt(ds);
-        stmt.prepare(sql);
-        stmt.exec();
-        assertTrue(stmt.next(), "the select returns its row");
-        assertEq(sprintf("transaction-end-marker-%d-%d", getpid(), serial), stmt.fetchRow().marker);
-        stmt.close();
-        assertTrue(ds.currentThreadInTransaction(), "the statement holds the transaction lock");
-        return sql;
-    }
-
     private int backendPid(Datasource ds) {
         int rv = ds.selectRow("select pg_backend_pid() as pid").pid;
         ds.rollback();
         return rv;
     }
 
-    private rollbackIdle() {
+    private statementEnd(bool do_commit) {
         Datasource ds = open();
         on_exit ds.close();
         Datasource observer = open();
         on_exit observer.close();
         int pid = backendPid(ds);
-        string sql = statementSelect(ds);
+        string marker = sprintf("transaction-end-marker-%d-%d", getpid(), ++serial);
+        string sql = sprintf("select '%s' as marker", marker);
+        SQLStatement stmt(ds);
+        stmt.prepare(sql);
+        stmt.exec();
+        assertTrue(stmt.next(), "the select returns its row");
+        assertEq(marker, stmt.fetchRow().marker);
+        stmt.close();
+        assertTrue(ds.currentThreadInTransaction(), "the statement holds the transaction lock");
 
-        ds.rollback();
-        hash<auto> row = activity(observer, pid);
-        assertEq(sql, row.query, "nothing is sent to the server");
-        assertEq("idle", row.state, "the backend has no transaction");
+        hash<auto> before = activity(observer, pid);
+        assertEq(sql, before.query, "the backend ran the select");
+        assertEq("idle in transaction", before.state, "the statement started a server transaction");
+        if (do_commit) {
+            ds.commit();
+        } else {
+            ds.rollback();
+        }
+        hash<auto> after = activity(observer, pid);
+        assertEq(do_commit ? "commit" : "rollback", after.query, "the transaction end is sent");
+        assertEq("idle", after.state, "the backend has no transaction");
         assertFalse(ds.currentThreadInTransaction(), "the transaction lock is released");
         assertEq(1, ds.selectRow("select 1 as one").one.toInt(), "the connection is usable");
         ds.rollback();
     }
 
-    private commitIdle() {
+    private directSelect() {
         Datasource ds = open();
         on_exit ds.close();
         Datasource observer = open();
         on_exit observer.close();
         int pid = backendPid(ds);
-        string sql = statementSelect(ds);
+        assertEq(1, ds.select("select 1 as one").one[0].toInt());
+        assertEq("idle", activity(observer, pid).state, "a direct select starts no server transaction");
+        assertFalse(ds.currentThreadInTransaction(), "a direct select holds no transaction lock");
+    }
 
-        ds.commit();
+    private idleEnd(bool do_commit) {
+        Datasource ds = open();
+        on_exit ds.close();
+        Datasource observer = open();
+        on_exit observer.close();
+        int pid = backendPid(ds);
+        # End the transaction on the server while Qore still holds the lock. Without that lock,
+        # Datasource::commit() and rollback() would first start a new transaction.
+        ds.beginTransaction();
+        ds.exec("rollback");
+        string sql = "select 1 as one";
+        assertEq(1, ds.select(sql).one[0].toInt());
+        assertTrue(ds.currentThreadInTransaction(), "the datasource still holds the lock");
+        assertEq("idle", activity(observer, pid).state, "the server transaction already ended");
+        if (do_commit) {
+            ds.commit();
+        } else {
+            ds.rollback();
+        }
         hash<auto> row = activity(observer, pid);
         assertEq(sql, row.query, "nothing is sent to the server");
         assertEq("idle", row.state, "the backend has no transaction");
