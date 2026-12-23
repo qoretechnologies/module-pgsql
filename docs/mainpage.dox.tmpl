@@ -179,6 +179,12 @@ if (exists event) {
 
     Note that an exception while already in a transaction will have the effect that the pgsql connection cannot be used until the transaction is closed; this is different from most other current Qore DBI drivers. An exception in a Datasource::exec() method as the first statement of a transaction will cause an automatic implicit \c "rollback" to be executed to maintain compatibility with other Qore DBI drivers.
 
+    Start transactions with Datasource::beginTransaction() or a statement executed with Datasource::exec(), and not with
+    SQL text through a select method: the datasource does not know such a transaction.  When the datasource starts a
+    transaction while the server still has one open that the datasource does not know, including at the start of
+    Datasource::commit() or Datasource::rollback() outside a transaction, the driver rolls back the unknown transaction
+    and raises \c DBI:PGSQL:TRANSACTION-ERROR (since version 3.7).
+
     @subsection pgsql_commit_outcome Commits with an Unknown Outcome
 
     When the connection is lost after \c COMMIT was sent and before its answer arrives, neither the driver nor the

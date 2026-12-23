@@ -567,6 +567,8 @@ protected:
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
     int opt_query_timeout = 0;
+    // true while the waits for the server are limited without the option; see QpgWaitLimit
+    bool limit_wait = false;
     int opt_connect_timeout = PGSQL_DEF_CONNECT_TIMEOUT;
     int opt_tcp_user_timeout = PGSQL_DEF_TCP_USER_TIMEOUT;
     // true if tcp-user-timeout was set explicitly in the datasource options; an explicit value is
@@ -1025,6 +1027,11 @@ public:
         doLostConnectionError(true, nullptr, xsink);
         return -1;
     }
+
+    //! replaces a lost session with a new one, as PQreset() does; the caller checks the status afterwards
+    /** The wait is limited while limit_wait is set; the connection is closed when the time is over
+    */
+    DLLLOCAL void resetConnection();
 
     //! ends a lost transaction at the caller's request (rollback()): if the send that found the loss did not reset the
     //! connection (a native COPY or a session setting), it is reset now, so that the caller's next statement has a

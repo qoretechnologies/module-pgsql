@@ -9,6 +9,13 @@
       a program can tell a commit with an unknown outcome from a transaction that was certainly not committed (see
       @ref pgsql_commit_outcome) (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue
       9575</a>)
+    - a transaction that was not started by the datasource, for example with SQL text through a select method, is no
+      longer continued when the datasource starts a transaction: it is rolled back, and the call raises
+      \c DBI:PGSQL:TRANSACTION-ERROR (see @ref pgsqltrans)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9799">qore issue 9799</a>)
+    - the start and the rollback of a transaction are limited to 30 seconds while a request to stop the thread cannot
+      end them and the \c "query-timeout" option is not set (see @ref pgsqloptionsguide)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9799">qore issue 9799</a>)
 
     @section pgsql36 pgsql Driver Version 3.6
     - fixed a data-integrity bug where a connection lost during \c COMMIT (or other in-transaction control statements

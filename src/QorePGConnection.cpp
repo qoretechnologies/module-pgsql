@@ -3802,6 +3802,34 @@ PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* t
     return res;
 }
 
+//! limits the waits at the start and end of a transaction while requests to stop the thread are held back
+/** Qore holds them back for a rollback (qore#9799), so nothing else would end the wait for a server that does not
+    answer.  The option "query-timeout" applies instead if it is set.  When the time is over and the server does not
+    confirm a cancellation either, the connection is closed, which ends the transaction as well.
+*/
+class QpgWaitLimit {
+public:
+    //! the limit in milliseconds
+    static constexpr int Ms = 30000;
+
+    DLLLOCAL QpgWaitLimit(bool& flag) : flag(flag), saved(flag) {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        flag = qore_is_cancel_deferred();
+#endif
+    }
+
+    DLLLOCAL ~QpgWaitLimit() {
+        flag = saved;
+    }
+
+    QpgWaitLimit(const QpgWaitLimit&) = delete;
+    QpgWaitLimit& operator=(const QpgWaitLimit&) = delete;
+
+private:
+    bool& flag;
+    const bool saved;
+};
+
 PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
     command_sent = false;
@@ -3819,7 +3847,8 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
     return nparams < 0 ? PQexec(pc, sql)
         : PQexecParams(pc, sql, nparams, types, values, lengths, formats, result_format);
 #else
-    int64 deadline = opt_query_timeout > 0 ? q_clock_getmicros_monotonic() / 1000 + opt_query_timeout : -1;
+    const int timeout_ms = opt_query_timeout > 0 ? opt_query_timeout : (limit_wait ? QpgWaitLimit::Ms : 0);
+    int64 deadline = timeout_ms ? q_clock_getmicros_monotonic() / 1000 + timeout_ms : -1;
     bool blocking = !PQisnonblocking(pc);
     if (blocking && PQsetnonblocking(pc, 1)) {
         return nullptr;
@@ -3870,7 +3899,7 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
             if (!*xsink) {
                 if (!events) {
                     xsink->raiseException("DBI:PGSQL:QUERY-TIMEOUT", "PostgreSQL query exceeded %d milliseconds",
-                        opt_query_timeout);
+                        timeout_ms);
                 } else {
                     xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "waiting for PostgreSQL");
                 }
@@ -4120,7 +4149,7 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
                 return -1;
             }
 
-            PQreset(conn->get());
+            conn->resetConnection();
 
             // a new session has the server's default client encoding and zone; set the connection's own before
             // anything else runs
@@ -4756,6 +4785,33 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
     return res.exec("commit", xsink, QpgTxControl::Commit);
 }
 
+void QorePGConnection::resetConnection() {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+    if (limit_wait) {
+        // PQreset() waits for the server without a limit
+        if (!PQresetStart(pc)) {
+            return;
+        }
+        const int64 deadline = q_clock_getmicros_monotonic() / 1000 + QpgWaitLimit::Ms;
+        ExceptionSink wait_xsink;
+        PostgresPollingStatusType st = PGRES_POLLING_WRITING;
+        while (st != PGRES_POLLING_OK && st != PGRES_POLLING_FAILED) {
+            if (pgsql_wait_socket(PQsocket(pc), st == PGRES_POLLING_READING ? POLLIN : POLLOUT, deadline,
+                &wait_xsink) <= 0) {
+                // the connection cannot be used; its owner closes it, and opens another one
+                wait_xsink.clear();
+                PQfinish(pc);
+                pc = nullptr;
+                return;
+            }
+            st = PQresetPoll(pc);
+        }
+        return;
+    }
+#endif
+    PQreset(pc);
+}
+
 int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
     tx_lost = false;
     if (!pc || PQstatus(pc) != CONNECTION_BAD) {
@@ -4764,7 +4820,7 @@ int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
     if (checkReconnect(xsink)) {
         return -1;
     }
-    PQreset(pc);
+    resetConnection();
     if (PQstatus(pc) == CONNECTION_OK) {
         return restoreSession(xsink);
     }
@@ -4772,6 +4828,7 @@ int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
 }
 
 int QorePGConnection::rollback(ExceptionSink *xsink) {
+    QpgWaitLimit wait_limit(limit_wait);
     QpgTransactionEnd tx_end(tx_lost, tx_partly_committed);
     // the loss of a transaction is reported once, by the statement that found it; rolling it back then ends it
     // without a second error, and the idle new session needs no ROLLBACK
@@ -4787,13 +4844,24 @@ int QorePGConnection::rollback(ExceptionSink *xsink) {
 }
 
 int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
-    // starting a transaction that is already open is a no-op: PostgreSQL refuses BEGIN in an open (or failed)
-    // transaction with a warning, which it writes to its log; a connection in an unknown state still sends BEGIN,
-    // so that a lost connection is detected and handled when the transaction is started
+    QpgWaitLimit wait_limit(limit_wait);
     PGTransactionStatusType status = PQtransactionStatus(pc);
     if (status == PQTRANS_INTRANS || status == PQTRANS_INERROR) {
-        return 0;
+        // starting the transaction of the datasource again is a no-op: PostgreSQL refuses BEGIN in an open (or failed)
+        // transaction with a warning, which it writes to its log
+        if (ds->isInTransaction() || ds->activeTransaction()) {
+            return 0;
+        }
+        // the datasource does not know this transaction (it was started with SQL, or a commit or rollback did not end
+        // it): whoever starts a transaction now must not continue and commit the work of somebody else
+        if (!rollback(xsink)) {
+            xsink->raiseException("DBI:PGSQL:TRANSACTION-ERROR", "cannot start a transaction: the connection had a "
+                "transaction open that was not started by the datasource; it has been rolled back");
+        }
+        return -1;
     }
+    // a connection in an unknown state still sends BEGIN, so that a lost connection is detected and handled when the
+    // transaction is started
     if (!ds->isInTransaction() && !ds->activeTransaction()) {
         // the datasource starts another transaction: one that was lost was none of the datasource (ex: started with SQL
         // through a select method), which cannot end it, as commit() and rollback() start a transaction first in this
@@ -5924,7 +5992,7 @@ int QorePGConnection::checkStandbyReadOnly(const PGresult* res, ExceptionSink* x
     if (checkReconnect(xsink)) {
         return -1;
     }
-    PQreset(pc);
+    resetConnection();
     // a new session has the server's default client encoding and zone; set the connection's own before anything
     // else runs, as after any reconnection
     if (PQstatus(pc) == CONNECTION_OK) {
