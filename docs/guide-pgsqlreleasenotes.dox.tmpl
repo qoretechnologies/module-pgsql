@@ -4,6 +4,13 @@
 
     @tableofcontents
 
+    @section pgsql39 pgsql Driver Version 3.9
+    - Datasource::commit() raises \c DBI:PGSQL:COMMIT-ERROR when the server rolls the transaction back because a
+      statement of it had failed; it returned without an error before, although none of the work was stored.  To keep
+      the earlier work, create a savepoint before a statement that can fail, and roll back to it when the statement
+      fails (see @ref pgsqltrans) (<a href="https://github.com/qoretechnologies/qore/issues/9797">qore issue
+      9797</a>)
+
     @section pgsql38 pgsql Driver Version 3.8
     - the new \c "transaction-lock-timeout-ms" option limits lock waits for each transaction without changing
       the session setting (see @ref pgsqloptionsguide,

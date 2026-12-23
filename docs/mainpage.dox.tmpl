@@ -179,6 +179,22 @@ if (exists event) {
 
     Note that an exception while already in a transaction will have the effect that the pgsql connection cannot be used until the transaction is closed; this is different from most other current Qore DBI drivers. An exception in a Datasource::exec() method as the first statement of a transaction will cause an automatic implicit \c "rollback" to be executed to maintain compatibility with other Qore DBI drivers.
 
+    When a statement of a transaction fails, the server refuses every later statement of the transaction and answers its
+    \c COMMIT with a rollback.  Datasource::commit(), and a \c COMMIT, \c END or \c PREPARE \c TRANSACTION sent as SQL,
+    then raise \c DBI:PGSQL:COMMIT-ERROR (since version 3.9): none of the work was stored, and the transaction has ended,
+    so it must be repeated as a whole.  To go on after a statement that can fail, set a savepoint before it and roll back
+    to the savepoint when it fails:
+    @code{.py}
+ds.exec("savepoint s");
+try {
+    ds.exec("insert into t (id) values (%v)", id);
+} catch (hash<ExceptionInfo> ex) {
+    ds.exec("rollback to savepoint s");
+}
+# commits all the work of the transaction except that of the failed statement
+ds.commit();
+    @endcode
+
     Start transactions with Datasource::beginTransaction() or a statement executed with Datasource::exec(), and not with
     SQL text through a select method: the datasource does not know such a transaction.  When the datasource starts a
     transaction while the server still has one open that the datasource does not know, including at the start of
@@ -210,9 +226,9 @@ if (exists event) {
       began is not remembered.
 
     The key is absent when the server cannot have committed: when it refused the commit (for example, because of a
-    deferred constraint), when the connection was lost at an earlier statement, also for the statements and the
-    Datasource::commit() after it, when it was lost during a rollback, and when a transaction could not be started,
-    unless a part of the transaction was committed before.
+    deferred constraint, or as a statement of the transaction had failed), when the connection was lost at an earlier
+    statement, also for the statements and the Datasource::commit() after it, when it was lost during a rollback, and
+    when a transaction could not be started, unless a part of the transaction was committed before.
 
     It is also absent for a plain query (\c SELECT, \c VALUES, \c TABLE, \c SHOW) outside a transaction when the
     datasource is not in autocommit mode.  A query that changes data through a function or with \c SELECT \c INTO is not

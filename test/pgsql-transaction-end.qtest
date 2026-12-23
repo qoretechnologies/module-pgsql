@@ -23,6 +23,15 @@ class TransactionEndTest inherits Test {
         addTestCase("a rollback of an open transaction is sent and undoes its work", \rollbackOpen());
         addTestCase("a commit of an open transaction is sent and keeps its work", \commitOpen());
         addTestCase("a rollback of a failed transaction is sent and ends it", \rollbackFailed());
+        foreach string kind in ("Datasource", "DatasourcePool") {
+            foreach bool use_stmt in (False, True) {
+                addTestCase(sprintf("a commit of a failed transaction raises an error: %s, %s", kind,
+                    use_stmt ? "SQLStatement" : "direct"), \commitFailed(), (kind, use_stmt));
+            }
+        }
+        addTestCase("a commit after a rollback to a savepoint", \commitSavepoint());
+        addTestCase("a commit of a failed transaction sent as SQL", \commitFailedSql());
+        addTestCase("a failed statement in autocommit mode", \autocommitFailed());
         set_return_value(main());
     }
 
@@ -167,5 +176,116 @@ class TransactionEndTest inherits Test {
         assertEq("idle", row.state, "the failed transaction is ended");
         assertEq(1, ds.selectRow("select 1 as one").one.toInt(), "the connection is usable");
         ds.rollback();
+    }
+
+    #! returns a datasource or a pool with one connection, whose connection has an empty temporary table
+    private AbstractDatasource openKind(string kind) {
+        open().close();
+        hash<auto> opts = parse_datasource(ENV.QORE_DB_CONNSTR_PGSQL);
+        AbstractDatasource ds = kind == "Datasource"
+            ? new Datasource(opts)
+            : new DatasourcePool(opts + {"options": (opts.options ?? {}) + {"min": 1, "max": 1}});
+        ds.exec("create temporary table commit_probe (id int primary key)");
+        ds.commit();
+        return ds;
+    }
+
+    private static list<auto> ids(AbstractDatasource ds) {
+        on_exit ds.rollback();
+        return map $1.id.toInt(), ds.selectRows("select id from commit_probe order by id");
+    }
+
+    # qore#9797: the server answers the COMMIT of a failed transaction with a rollback, which is not a success
+    private commitFailed(string kind, bool use_stmt) {
+        AbstractDatasource ds = openKind(kind);
+        *SQLStatement stmt = use_stmt ? new SQLStatement(ds) : NOTHING;
+        code exec = sub (string sql) {
+            if (stmt) {
+                stmt.prepare(sql);
+                stmt.exec();
+            } else {
+                ds.exec(sql);
+            }
+        };
+        ds.beginTransaction();
+        exec("insert into commit_probe values (1)");
+        assertThrows("DBI:PGSQL:ERROR", exec, ("insert into commit_probe values (1)",), "a statement fails");
+        try {
+            call_object_method(stmt ?? ds, "commit");
+            fail("the commit succeeded");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI:PGSQL:COMMIT-ERROR", ex.err);
+            assertRegex("rolled the transaction back.*repeat the whole transaction", ex.desc);
+            assertNothing(ex.arg.commit_outcome_unknown, "the outcome is known");
+            assertNothing(ex.next, "one error");
+        }
+        # the transaction has ended: nothing is held
+        assertFalse(ds.currentThreadInTransaction(), "no transaction");
+        assertEq((), TransactionEndTest::ids(ds), "nothing was stored");
+        # another thread gets the lock or the only connection at once, and the next transaction is committed
+        Queue q();
+        background sub () {
+            try {
+                ds.exec("insert into commit_probe values (2)");
+                ds.commit();
+                q.push("ok");
+            } catch (hash<ExceptionInfo> ex) {
+                q.push(ex.err + ": " + ex.desc);
+            }
+        }();
+        assertEq("ok", q.get(), "another thread");
+        ds.beginTransaction();
+        exec("insert into commit_probe values (3)");
+        call_object_method(stmt ?? ds, "commit");
+        assertEq((2, 3), TransactionEndTest::ids(ds), "the next transactions are stored");
+    }
+
+    # a failed statement that was undone with a savepoint does not fail the transaction
+    private commitSavepoint() {
+        AbstractDatasource ds = openKind("Datasource");
+        ds.exec("insert into commit_probe values (1)");
+        ds.exec("savepoint s");
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("insert into commit_probe values (1)",));
+        ds.exec("rollback to savepoint s");
+        ds.exec("insert into commit_probe values (2)");
+        ds.commit();
+        assertEq((1, 2), TransactionEndTest::ids(ds));
+        # a savepoint that was released protects nothing
+        ds.exec("insert into commit_probe values (3)");
+        ds.exec("savepoint s");
+        ds.exec("release savepoint s");
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("insert into commit_probe values (3)",));
+        assertThrows("DBI:PGSQL:COMMIT-ERROR", \ds.commit());
+        assertEq((1, 2), TransactionEndTest::ids(ds));
+    }
+
+    # the same with a COMMIT, an END or a PREPARE TRANSACTION as text
+    private commitFailedSql() {
+        foreach string sql in ("commit", "/* c */ END", "prepare transaction 'qore_9797'") {
+            AbstractDatasource ds = openKind("Datasource");
+            ds.beginTransaction();
+            assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("select 1 / 0",), sql);
+            assertThrows("DBI:PGSQL:COMMIT-ERROR", sql =~ /prepare/ ? "instead of preparing" : "instead of committing",
+                \ds.exec(), (sql,), sql);
+            ds.rollback();
+            assertEq(1, ds.selectRow("select 1 as one").one.toInt(), sql);
+            ds.rollback();
+        }
+    }
+
+    # each statement is a transaction of its own
+    private autocommitFailed() {
+        AbstractDatasource ds = openKind("Datasource");
+        cast<Datasource>(ds).setAutoCommit(True);
+        ds.exec("insert into commit_probe values (1)");
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("insert into commit_probe values (1)",));
+        ds.exec("insert into commit_probe values (2)");
+        assertEq((1, 2), map $1.id.toInt(), ds.selectRows("select id from commit_probe order by id"));
+        # a transaction started with SQL
+        ds.exec("begin");
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("insert into commit_probe values (1)",));
+        assertThrows("DBI:PGSQL:COMMIT-ERROR", \ds.exec(), ("commit",));
+        ds.exec("insert into commit_probe values (3)");
+        assertEq((1, 2, 3), map $1.id.toInt(), ds.selectRows("select id from commit_probe order by id"));
     }
 }
