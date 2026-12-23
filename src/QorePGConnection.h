@@ -460,6 +460,7 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_KEEPALIVES_IDLE     "keepalives-idle"
 #define PGSQL_OPT_KEEPALIVES_INTERVAL "keepalives-interval"
 #define PGSQL_OPT_KEEPALIVES_COUNT    "keepalives-count"
+#define PGSQL_OPT_TX_LOCK_TIMEOUT     "transaction-lock-timeout-ms"
 #define PGSQL_OPT_QUERY_TIMEOUT       "query-timeout"
 #define PGSQL_OPT_CONNECT_TIMEOUT     "connect-timeout"
 #define PGSQL_OPT_TCP_USER_TIMEOUT    "tcp-user-timeout"
@@ -567,6 +568,7 @@ protected:
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
     int opt_query_timeout = 0;
+    int opt_tx_lock_timeout = 0;
     // true while the waits for the server are limited without the option; see QpgWaitLimit
     bool limit_wait = false;
     int opt_connect_timeout = PGSQL_DEF_CONNECT_TIMEOUT;
@@ -614,7 +616,7 @@ protected:
     QorePGBulkCopyState* bulk_copy = nullptr;
 #endif
 
-    //! true if the sandbox refused a reconnect of the connection: the driver call that needed it aborts the
+    //! true if a reconnect was refused or transaction setup cleanup failed: the driver call aborts the
     //! connection when it ends (QorePGAbortGuard), so that the next use reopens it with Datasource::open()
     bool abort_pending = false;
 
@@ -766,6 +768,16 @@ public:
             opt_keepalives_count = static_cast<int>(val.getAsBigInt());
             return 0;
         }
+        if (!strcasecmp(opt, PGSQL_OPT_TX_LOCK_TIMEOUT)) {
+            int64 timeout = val.getAsBigInt();
+            if (timeout < 0 || timeout > INT_MAX) {
+                xsink->raiseException("DBI:PGSQL-OPTION-ERROR", PGSQL_OPT_TX_LOCK_TIMEOUT
+                    " must be 0 through %d milliseconds", INT_MAX);
+                return -1;
+            }
+            opt_tx_lock_timeout = static_cast<int>(timeout);
+            return 0;
+        }
         if (!strcasecmp(opt, PGSQL_OPT_QUERY_TIMEOUT)) {
             int64 timeout = val.getAsBigInt();
             if (timeout < 0 || timeout > INT_MAX) {
@@ -858,6 +870,8 @@ public:
             return static_cast<int64>(opt_keepalives_count);
         if (!strcasecmp(opt, PGSQL_OPT_CONNECT_TIMEOUT))
             return static_cast<int64>(opt_connect_timeout);
+        if (!strcasecmp(opt, PGSQL_OPT_TX_LOCK_TIMEOUT))
+            return static_cast<int64>(opt_tx_lock_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_QUERY_TIMEOUT))
             return static_cast<int64>(opt_query_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
@@ -1117,7 +1131,7 @@ public:
     */
     DLLLOCAL int checkReconnect(ExceptionSink* xsink);
 
-    //! returns true if a reconnect of the connection was refused, and the connection is to be aborted
+    //! returns true if the connection must be aborted when the driver call ends
     DLLLOCAL bool abortPending() const {
         return abort_pending;
     }
@@ -1135,7 +1149,7 @@ private:
     DLLLOCAL int applySessionTimeZone(const QorePGTimeZoneSpec& spec, ExceptionSink* xsink);
 };
 
-//! Aborts the connection of a datasource when a driver call in which a reconnect was refused ends
+//! Aborts a connection that cannot be reused when the driver call ends
 /** Placed at the start of every driver method that runs SQL on an open connection; the abort closes the connection
     and the statements prepared on it, which deletes the driver's objects (the connection and the statements), so it
     is made only once the driver call no longer uses them (qore#8669)

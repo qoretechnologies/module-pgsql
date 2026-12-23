@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.5...3.31)
 project(qore-pgsql-module)
 
 set (VERSION_MAJOR 3)
-set (VERSION_MINOR 7)
+set (VERSION_MINOR 8)
 set (VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")

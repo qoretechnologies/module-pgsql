@@ -16,6 +16,11 @@
     - \c "keepalives-idle": an integer option (default: \c 60) giving the number of seconds of connection idle time before the first TCP keepalive probe is sent (libpq \c keepalives_idle)
     - \c "keepalives-interval": an integer option (default: \c 10) giving the number of seconds between TCP keepalive probes after the first (libpq \c keepalives_interval)
     - \c "keepalives-count": an integer option (default: \c 3) giving the number of unacknowledged TCP keepalive probes after which the connection is considered dead (libpq \c keepalives_count)
+    - \c "transaction-lock-timeout-ms": limit each lock wait to 1 through 2147483647 milliseconds. Zero (the
+      default) leaves the server setting unchanged. The driver issues <tt>SET LOCAL lock_timeout</tt> immediately
+      after each explicit or implicit <tt>BEGIN</tt>. Changing the option affects the next transaction. Commit and
+      rollback restore the session setting. To include a read that would otherwise run outside a transaction,
+      call \c beginTransaction() first. An unblocked statement can run longer than the limit.
     - \c "query-timeout": maximum milliseconds to wait for a synchronous SQL command. Zero (the default) disables the
       deadline. With %Qore 3.0 or later, thread cancellation, program interruption and expiry of this deadline interrupt
       a server wait, including a lock wait. Expiry raises \c DBI:PGSQL:QUERY-TIMEOUT. After PostgreSQL acknowledges the

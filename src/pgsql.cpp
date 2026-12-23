@@ -932,6 +932,8 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     register_plain_option(PGSQL_OPT_KEEPALIVES_IDLE, "seconds of idle time before the first TCP keepalive probe is sent (libpq keepalives_idle; default: 60); ignored when 'keepalives' is False", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_KEEPALIVES_INTERVAL, "seconds between TCP keepalive probes after the first (libpq keepalives_interval; default: 10); ignored when 'keepalives' is False", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_KEEPALIVES_COUNT, "number of unacknowledged TCP keepalive probes before the connection is considered dead (libpq keepalives_count; default: 3); ignored when 'keepalives' is False", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_TX_LOCK_TIMEOUT, "maximum milliseconds per lock wait in each new transaction, "
+        "0 keeps the server setting", bigIntTypeInfo);
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     register_plain_option(PGSQL_OPT_QUERY_TIMEOUT, "maximum milliseconds to wait for a synchronous query; 0 disables the deadline", bigIntTypeInfo);
 #endif
