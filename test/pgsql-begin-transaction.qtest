@@ -19,6 +19,7 @@ class BeginTransactionTest inherits Test {
         addTestCase("an open transaction sends nothing and stays intact", \openTransaction());
         addTestCase("a failed transaction sends nothing and can be rolled back", \failedTransaction());
         addTestCase("a pooled connection in a transaction sends nothing", \pooledTransaction());
+        addTestCase("a transaction that the datasource did not start is not continued", \foreignTransaction());
         set_return_value(main());
     }
 
@@ -122,5 +123,43 @@ class BeginTransactionTest inherits Test {
         assertEq(sql, row.query, "nothing is sent to the server");
         assertEq("idle in transaction", row.state, "the backend is still in the transaction");
         pool.rollback();
+    }
+
+    # a transaction started with SQL through a select method is unknown to the datasource (qore#9799)
+    private foreignTransaction() {
+        foreach string kind in ("Datasource", "DatasourcePool") {
+            foreach string start in ("beginTransaction", "exec", "commit") {
+                foreach bool failed in ((False, True)) {
+                    string info = sprintf("%s, %s%s", kind, start, failed ? ", failed" : "");
+                    AbstractDatasource ds = kind == "Datasource" ? open()
+                        : new DatasourcePool(parse_datasource(connstr()) + {"options": {"min": 1, "max": 1}});
+                    Datasource observer = open();
+                    on_exit observer.close();
+                    int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+                    ds.selectRow("begin");
+                    ds.selectRow("create temporary table foreign_probe (id int)");
+                    if (failed) {
+                        assertThrows("DBI:PGSQL:ERROR", \ds.selectRow(), ("select 1 / 0 as failure",), info);
+                    }
+                    assertThrows("DBI:PGSQL:TRANSACTION-ERROR", sub () {
+                        call_object_method_args(ds, start, start == "exec" ? ("select 1 as one",) : ());
+                    }, NOTHING, info);
+                    if (start == "exec") {
+                        # a failed exec() keeps the pool's connection for the thread until the rollback
+                        ds.rollback();
+                    }
+                    assertFalse(ds.currentThreadInTransaction(), info);
+                    # its work is rolled back, and the connection is usable
+                    assertEq("idle", activity(observer, pid).state, info);
+                    ds.beginTransaction();
+                    assertEq(0, ds.selectRow("select count(1) as c from pg_catalog.pg_class where relname = "
+                        "'foreign_probe' and pg_catalog.pg_table_is_visible(oid)").c.toInt(), info);
+                    ds.commit();
+                    if (ds instanceof Datasource) {
+                        cast<Datasource>(ds).close();
+                    }
+                }
+            }
+        }
     }
 }

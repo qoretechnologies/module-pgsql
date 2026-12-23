@@ -24,6 +24,9 @@
       \c DBI:PGSQL:CONNECTION-ERROR. Close and reopen the datasource to establish a new session.
       With libpq 17 or later, the cancel exchange and draining the result share a one-second grace period. Earlier
       libpq versions send the cancel request synchronously, subject to the connection's network timeouts.
+      Without this option, the start and the rollback of a transaction are still limited while a request to stop the
+      thread cannot end them, as in Datasource::rollback() with %Qore 3.0 or later: to 30 seconds for each command, and
+      for a new session that replaces a lost one.  If the server does not answer in this time, the connection is closed.
     - \c "connect-timeout": an integer option (default: \c 0) giving the maximum time in seconds for each connection endpoint (libpq \c connect_timeout); a timed-out host is skipped and the remaining hosts are tried with a fresh timeout. \c 0 means no client-side limit
     - \c "tcp-user-timeout": an integer option (default: \c 30000) giving the maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq \c tcp_user_timeout, the \c TCP_USER_TIMEOUT socket option); this bounds how long a query in flight blocks when the server's host disappears without closing the connection; \c 0 uses the operating-system default; see @ref pgsql_connection_options
     - \c "application-name": a string option (unset by default) giving an application name reported to the server and shown in \c pg_stat_activity.application_name (libpq \c application_name); useful for identifying which client or connection pool owns each backend

@@ -60,6 +60,7 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
         addTestCase("COPY stream abort", \copyStreamAbortTest());
         addTestCase("COPY stream rejection", \copyStreamRejectionTest());
         addTestCase("COPY stream unmonitored", \copyStreamUnmonitoredTest());
+        addTestCase("observer closes the datasource", \observerCloseTest());
 
         set_return_value(main());
     }
@@ -227,6 +228,38 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
         assertEq(SQL_MUTATION_OUTCOME_NOT_EXECUTED, ends[0].outcome);
         assertTrue(ends[0].replay_safe);
 
+        db.clearMutationObserver();
+        assertEq(0, db.selectRow(sprintf("select count(1) as c from %s", TableName)).c);
+        db.commit();
+    }
+
+    #! an observer can close the datasource at the end of a failed native bulk load, which deletes the connection
+    /** a use of the deleted connection is reported only by a memory checker such as valgrind
+    */
+    observerCloseTest() {
+        Datasource db = getDs();
+        on_exit {
+            db.clearMutationObserver();
+            dropTable(db);
+        }
+
+        db.setMutationObserver(*hash<SqlMutationDecisionInfo> sub (hash<SqlMutationEventInfo> ev) {
+            events += ev;
+            if (ev.event == SQL_MUTATION_EVENT_STREAM_END) {
+                db.close();
+            }
+            return NOTHING;
+        }, SQL_MUTATION_MASK_ALL);
+
+        {
+            SqlMutationDeclaration decl(db, CopyInfo);
+            db.bulkLoadBegin(TableName, ("int_col", "text_col"));
+            db.bulkLoadRows({"int_col": ("no number",), "text_col": ("x",)});
+            assertThrows("DBI:PGSQL:ERROR", \db.bulkLoadEnd(), True);
+        }
+        assertEq(1, (map $1, events, $1.event == SQL_MUTATION_EVENT_STREAM_END).size());
+
+        # the datasource can be used again
         db.clearMutationObserver();
         assertEq(0, db.selectRow(sprintf("select count(1) as c from %s", TableName)).c);
         db.commit();
