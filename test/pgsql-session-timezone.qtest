@@ -32,6 +32,7 @@ class SessionTimeZoneTest inherits Test {
         addTestCase("every pooled connection uses the declared zone", \pool());
         addTestCase("changing the option on an open connection changes the session zone", \changeOpen());
         addTestCase("a rolled back transaction does not revert the declared zone", \rollbackKeepsZone());
+        addTestCase("a refused commit does not revert the declared zone", \refusedCommitKeepsZone());
         addTestCase("without the option the session uses the Program's zone", \programZone());
         addTestCase("a zone loaded from a file is set by its region name", \fileZone());
         addTestCase("a zone without a region name keeps the session's zone", \unnamedZone());
@@ -249,6 +250,19 @@ class SessionTimeZoneTest inherits Test {
         assertEq(zone, ds.selectRow("select pg_catalog.current_setting('TimeZone') as zone").zone);
         ds.rollback();
         # PostgreSQL reverts a SET made in a transaction that is rolled back; the declared zone must remain
+        assertEq(zone, ds.selectRow("select pg_catalog.current_setting('TimeZone') as zone").zone);
+        ds.commit();
+        checkSession(ds, zone);
+    }
+
+    # qore#9797: a commit that the server refuses rolls the transaction back as well
+    private refusedCommitKeepsZone() {
+        string zone = differentZone(Regions);
+        Datasource ds = plain(); on_exit ds.close();
+        ds.beginTransaction();
+        ds.setOption("timezone", zone);
+        assertThrows("DBI:PGSQL:ERROR", \ds.exec(), ("select 1 / 0",));
+        assertThrows("DBI:PGSQL:COMMIT-ERROR", \ds.commit());
         assertEq(zone, ds.selectRow("select pg_catalog.current_setting('TimeZone') as zone").zone);
         ds.commit();
         checkSession(ds, zone);

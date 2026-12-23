@@ -4095,8 +4095,13 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     //printd(5, "QorePgsqlStatement::execIntern() rc: %d\n", rc);
     if (rc == PGRES_COMMAND_OK || rc == PGRES_TUPLES_OK) {
         if (ends_tx && !strcmp(PQcmdStatus(res), "ROLLBACK")) {
-            // the server's answer to the COMMIT or PREPARE TRANSACTION of a failed transaction
+            // the server's answer to the COMMIT or PREPARE TRANSACTION of a failed transaction: it has rolled the
+            // transaction back, which is no success, as all its work is gone (qore#9797)
             outcome_unknown = false;
+            conn->doRefusedCommitError(tx_ctrl == QpgTxControl::Prepare, res, xsink);
+            // the transaction that ended can have set the declared zone
+            conn->checkSessionTimeZone(xsink);
+            return -1;
         } else if (commits && tx_ctrl != QpgTxControl::Prepare) {
             recordCommitted();
         }
@@ -6100,6 +6105,14 @@ void QorePGConnection::doLostCommitError(bool prepare, const PGresult* res, Exce
         ? "connection to PostgreSQL database server lost during PREPARE TRANSACTION; it is unknown whether the "
             "transaction was prepared"
         : "connection to PostgreSQL database server lost during commit; transaction commit outcome is unknown");
+}
+
+void QorePGConnection::doRefusedCommitError(bool prepare, const PGresult* res, ExceptionSink* xsink) const {
+    xsink->raiseExceptionArg("DBI:PGSQL:COMMIT-ERROR", getExceptionArg(res, xsink), prepare
+        ? "the server rolled the transaction back instead of preparing it, as a statement of the transaction had "
+            "failed; repeat the whole transaction"
+        : "the server rolled the transaction back instead of committing it, as a statement of the transaction had "
+            "failed; none of its work was stored: repeat the whole transaction");
 }
 
 void QorePGConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {

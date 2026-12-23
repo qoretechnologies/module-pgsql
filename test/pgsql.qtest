@@ -335,7 +335,8 @@ class PgsqlTest inherits QUnit::Test {
                 db.exec("drop table " + table);
                 db.commit();
             } catch () {
-                db.commit();
+                # the server has failed the transaction, so there is nothing to commit
+                db.rollback();
             }
         }
 
@@ -348,7 +349,8 @@ class PgsqlTest inherits QUnit::Test {
                 db.exec(cmd + " " + proc);
                 db.commit();
             } catch () {
-                db.commit();
+                # the server has failed the transaction, so there is nothing to commit
+                db.rollback();
             }
         }
 
@@ -361,7 +363,8 @@ class PgsqlTest inherits QUnit::Test {
                 db.exec(cmd + " " + func);
                 db.commit();
             } catch () {
-                db.commit();
+                # the server has failed the transaction, so there is nothing to commit
+                db.rollback();
             }
         }
     }
@@ -1582,7 +1585,7 @@ class PgsqlTest inherits QUnit::Test {
             assertThrows("DBI:PGSQL:ERROR", sub () {
                 db.exec("COPY bulk_test (int_col) FROM STDIN", data);
             });
-            db.commit();
+            db.rollback();
         }
 
         # Test 7: COPY with empty hash returns 0
@@ -1618,10 +1621,10 @@ class PgsqlTest inherits QUnit::Test {
         Datasource db(connstr);
 
         # cleanup from any previous run
-        try { db.exec("DROP TABLE IF EXISTS vector_test"); db.commit(); } catch () { db.commit(); }
+        try { db.exec("DROP TABLE IF EXISTS vector_test"); db.commit(); } catch () { db.rollback(); }
 
         on_exit {
-            try { db.exec("DROP TABLE IF EXISTS vector_test"); db.commit(); } catch () { db.commit(); }
+            try { db.exec("DROP TABLE IF EXISTS vector_test"); db.commit(); } catch () { db.rollback(); }
         }
 
         # create test table

@@ -1112,6 +1112,9 @@ public:
     //! raises the exception for a connection lost during a COMMIT or, with @a prepare, a PREPARE TRANSACTION
     DLLLOCAL void doLostCommitError(bool prepare, const PGresult *res, ExceptionSink* xsink) const;
 
+    //! raises the exception for a COMMIT or PREPARE TRANSACTION that the server answered with a rollback (qore#9797)
+    DLLLOCAL void doRefusedCommitError(bool prepare, const PGresult* res, ExceptionSink* xsink) const;
+
     //! adds PGSQL_COMMIT_OUTCOME_UNKNOWN to the argument of the current exception and of those chained to it
     /** Each has the key, as a caller can judge them one by one.  An exception can come from the core (ex: a cancelled
         thread) and its argument cannot be changed there, so they are raised again with their codes and descriptions; an
