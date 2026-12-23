@@ -4,6 +4,11 @@
 
     @tableofcontents
 
+    @section pgsql38 pgsql Driver Version 3.8
+    - the new \c "transaction-lock-timeout-ms" option limits lock waits for each transaction without changing
+      the session setting (see @ref pgsqloptionsguide,
+      <a href="https://github.com/qoretechnologies/module-pgsql/issues/108">issue 108</a>)
+
     @section pgsql37 pgsql Driver Version 3.7
     - an exception after which the server may have committed has the key \c commit_outcome_unknown in its argument, so
       a program can tell a commit with an unknown outcome from a transaction that was certainly not committed (see

@@ -4428,6 +4428,10 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
             v = opths->getKeyValue(PGSQL_OPT_KEEPALIVES_COUNT);
             if (!v.isNothing())
                 opt_keepalives_count = static_cast<int>(v.getAsBigInt());
+            v = opths->getKeyValue(PGSQL_OPT_TX_LOCK_TIMEOUT);
+            if (!v.isNothing() && setOption(PGSQL_OPT_TX_LOCK_TIMEOUT, v, xsink)) {
+                return;
+            }
             v = opths->getKeyValue(PGSQL_OPT_QUERY_TIMEOUT);
             if (!v.isNothing() && setOption(PGSQL_OPT_QUERY_TIMEOUT, v, xsink)) {
                 return;
@@ -4873,7 +4877,40 @@ int QorePGConnection::begin_transaction(ExceptionSink *xsink) {
     QorePgsqlStatement res(this, ds->getQoreEncoding());
     // BEGIN before any statement in the transaction stays retryable on a dropped idle connection;
     // when already in an active transaction, in_trans prevents retry in execIntern() (qore#9575)
-    return res.exec("begin", xsink);
+    if (!opt_tx_lock_timeout) {
+        return res.exec("begin", xsink);
+    }
+    char sql[sizeof("SET LOCAL lock_timeout = 2147483647")];
+    snprintf(sql, sizeof(sql), "SET LOCAL lock_timeout = %d", opt_tx_lock_timeout);
+
+    // A C++ exception bypasses the datasource's return-code based cleanup. If even rollback
+    // fails, QorePGAbortGuard must close the connection before anyone can reuse it.
+    auto undo = [this, xsink]() noexcept {
+        try {
+            ExceptionSink cleanup;
+            if (rollback(&cleanup)) {
+                abort_pending = true;
+            }
+            xsink->assimilate(cleanup);
+        } catch (...) {
+            abort_pending = true;
+        }
+    };
+    try {
+        if (res.exec("begin", xsink)) {
+            return -1;
+        }
+        // Only BEGIN can be retried on a fresh session. Never replay SET LOCAL outside its transaction.
+        QorePgsqlStatement setting(this, ds->getQoreEncoding());
+        if (setting.exec(sql, xsink, QpgTxControl::Other)) {
+            undo();
+            return -1;
+        }
+    } catch (...) {
+        undo();
+        throw;
+    }
+    return 0;
 }
 
 QoreListNode* QorePGConnection::selectRows(const QoreString* qstr, const QoreListNode* args, ExceptionSink *xsink) {

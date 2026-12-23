@@ -1,0 +1,121 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.
+%modern
+%requires QUnit
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+%exec-class TransactionLockTimeoutTest
+
+class TransactionLockTimeoutTest inherits Test {
+    private {
+        const Option = "transaction-lock-timeout-ms";
+    }
+
+    constructor() : Test("PostgreSQL transaction lock timeout", "1.0", \ARGV) {
+        addTestCase("option default and range", \optionRange());
+        addTestCase("read-only transaction, commit, rollback and reuse", \explicitBegin());
+        addTestCase("implicit BEGIN applies the option before the first statement", \implicitBegin());
+        addTestCase("reuse of one pooled backend", \poolReuse());
+        addTestCase("BEGIN after a lost idle connection", \reconnect());
+        set_return_value(main());
+    }
+
+    private hash<auto> options(*int ms) {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        hash<auto> opts = parse_datasource(ENV.QORE_DB_CONNSTR_PGSQL);
+        if (exists ms) {
+            opts.options = (opts.options ?? {}) + {Option: ms};
+        }
+        return opts;
+    }
+
+    private Datasource open(*int ms) {
+        Datasource ds(options(ms));
+        ds.open();
+        return ds;
+    }
+
+    private string setting(AbstractDatasource ds) {
+        return ds.selectRow("show lock_timeout").lock_timeout;
+    }
+
+    private optionRange() {
+        Datasource ds = open();
+        on_exit ds.close();
+        assertEq(0, ds.getOption(Option));
+        ds.setOption(Option, 2147483647);
+        assertEq(2147483647, ds.getOption(Option));
+        foreach int invalid in (-1, 2147483648) {
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), (Option, invalid));
+            assertEq(2147483647, ds.getOption(Option));
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \open(), (invalid,));
+        }
+    }
+
+    private explicitBegin() {
+        Datasource ds = open(137);
+        on_exit ds.close();
+        assertEq(137, ds.getOption(Option));
+        string original = setting(ds);
+        ds.beginTransaction();
+        ds.execRaw("set transaction read only");
+        assertEq("137ms", setting(ds));
+        ds.setOption(Option, 231);
+        assertEq("137ms", setting(ds));
+        ds.commit();
+        assertEq(original, setting(ds));
+        ds.beginTransaction();
+        assertEq("231ms", setting(ds));
+        ds.rollback();
+        assertEq(original, setting(ds));
+        ds.setOption(Option, 0);
+        ds.beginTransaction();
+        assertEq(original, setting(ds));
+        ds.rollback();
+    }
+
+    private implicitBegin() {
+        Datasource ds = open();
+        on_exit ds.close();
+        string original = setting(ds);
+        ds.setOption(Option, 173);
+        assertEq("173ms", ds.exec("select current_setting('lock_timeout') as value").value[0]);
+        ds.commit();
+        assertEq(original, setting(ds));
+    }
+
+    private poolReuse() {
+        hash<auto> opts = options(197);
+        opts.options += {"min": 1, "max": 1};
+        DatasourcePool pool(opts);
+        on_exit pool.rollback();
+        int pid = pool.selectRow("select pg_backend_pid() as pid").pid;
+        string original = setting(pool);
+        foreach bool commit_tx in (True, False) {
+            pool.beginTransaction();
+            assertEq("197ms", setting(pool));
+            if (commit_tx) {
+                pool.commit();
+            } else {
+                pool.rollback();
+            }
+            assertEq(pid, pool.selectRow("select pg_backend_pid() as pid").pid);
+            assertEq(original, setting(pool));
+        }
+    }
+
+    private reconnect() {
+        Datasource ds = open(193);
+        on_exit ds.close();
+        Datasource observer = open();
+        on_exit observer.close();
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        assertTrue(observer.selectRow("select pg_terminate_backend(%v, 5000) as done", pid).done);
+        ds.beginTransaction();
+        assertEq("193ms", setting(ds));
+        assertTrue(pid != ds.selectRow("select pg_backend_pid() as pid").pid);
+        ds.rollback();
+    }
+}
