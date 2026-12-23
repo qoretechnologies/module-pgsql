@@ -4,6 +4,12 @@
 
     @tableofcontents
 
+    @section pgsql37 pgsql Driver Version 3.7
+    - an exception after which the server may have committed has the key \c commit_outcome_unknown in its argument, so
+      a program can tell a commit with an unknown outcome from a transaction that was certainly not committed (see
+      @ref pgsql_commit_outcome) (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue
+      9575</a>)
+
     @section pgsql36 pgsql Driver Version 3.6
     - fixed a data-integrity bug where a connection lost during \c COMMIT (or other in-transaction control statements
       such as \c ROLLBACK, \c SAVEPOINT, \c RELEASE, and \c PREPARE \c TRANSACTION) could be reconnected with
@@ -14,7 +20,8 @@
       connection is lost after \c BEGIN (from Datasource::beginTransaction(), from the first statement of an implicit
       transaction, or sent as SQL) and before the first statement, or between two statements, the statement that finds
       the loss raises \c DBI:PGSQL:CONNECTION-ERROR, and so does every statement and Datasource::commit() after it,
-      until Datasource::rollback() ends the lost transaction without a second error, and a native bulk load
+      until Datasource::rollback() ends the lost transaction without a second error or a refused Datasource::commit()
+      ends it, and a native bulk load
       (Datasource::bulkLoadBegin()) and \c COPY \c FROM \c STDIN are refused in the same way; only a connection
       with no transaction started reconnects and retries transparently
       (<a href="https://github.com/qoretechnologies/qore/issues/9575">qore issue 9575</a>, <a

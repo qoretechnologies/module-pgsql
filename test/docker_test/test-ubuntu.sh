@@ -67,6 +67,7 @@ done
 ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/build gosu qore:qore
 
 gosu qore:qore python3 -W error test/test_connect_failover.py -v
+gosu qore:qore python3 -W error test/test_commit_outcome.py -v
 
 # check the results
 for R in $RESULTS; do

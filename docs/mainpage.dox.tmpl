@@ -179,4 +179,63 @@ if (exists event) {
 
     Note that an exception while already in a transaction will have the effect that the pgsql connection cannot be used until the transaction is closed; this is different from most other current Qore DBI drivers. An exception in a Datasource::exec() method as the first statement of a transaction will cause an automatic implicit \c "rollback" to be executed to maintain compatibility with other Qore DBI drivers.
 
+    @subsection pgsql_commit_outcome Commits with an Unknown Outcome
+
+    When the connection is lost after \c COMMIT was sent and before its answer arrives, neither the driver nor the
+    program can know whether the server committed the transaction.  The exception, and each one chained to it with the
+    key \c next, then has the key \c commit_outcome_unknown with the value @ref Qore::True "True" in its argument
+    (since version 3.7); the other keys, the error codes and the descriptions are the same as without it.  An argument
+    that is not a hash, such as the error number of a system error, is then in the key \c arg of the new argument.
+
+    The key is set for:
+    - a connection lost during Datasource::commit() or a \c COMMIT, \c END, \c COMMIT \c PREPARED or
+      \c PREPARE \c TRANSACTION sent as SQL (\c DBI:PGSQL:CONNECTION-ERROR);
+    - a wait for the answer to one of these that ends early, with the \c "query-timeout" option
+      (\c DBI:PGSQL:QUERY-TIMEOUT) or because the thread or the \c Program is cancelled;
+    - a statement that fails in one of these ways while the server has no transaction open, as the server then commits
+      the statement on its own, also the end of a native \c COPY: in autocommit mode, and for a select method that
+      changes data (ex: \c INSERT with \c RETURNING) before a transaction is started with
+      Datasource::beginTransaction() or Datasource::exec(); with a %Qore version that does not start a
+      transaction for it, also for an @ref Qore::SQL::SQLStatement "SQLStatement";
+    - every later error of the server or of the connection, whether such a statement succeeded or not, until the
+      datasource's transaction is ended with commit() or rollback(): what the server committed on its own is not undone,
+      so the transaction as a whole must not simply be executed again.  This applies only to a statement executed in the
+      datasource's transaction: a select method starts none, so a statement that it executed before the transaction
+      began is not remembered.
+
+    The key is absent when the server cannot have committed: when it refused the commit (for example, because of a
+    deferred constraint), when the connection was lost at an earlier statement, also for the statements and the
+    Datasource::commit() after it, when it was lost during a rollback, and when a transaction could not be started,
+    unless a part of the transaction was committed before.
+
+    It is also absent for a plain query (\c SELECT, \c VALUES, \c TABLE, \c SHOW) outside a transaction when the
+    datasource is not in autocommit mode.  A query that changes data through a function or with \c SELECT \c INTO is not
+    recognized: execute it in a transaction.  An exception that is raised after the server has answered, for example by
+    the code of an observer or when a result value cannot be converted, does not have the key either, although the server
+    has committed.
+
+    When the connection is lost outside a transaction, a statement is sent once more on a new connection, and an
+    exception is raised only if that fails as well (not for \c COPY, nor for \c COMMIT, \c ROLLBACK, \c SAVEPOINT,
+    \c RELEASE and \c PREPARE \c TRANSACTION).  The server can have executed it the first time, so a statement that
+    must not take effect twice belongs in a transaction.
+
+    An exception raised later can hide the one with the key: after a lost commit there is no transaction to roll back, so
+    Datasource::rollback() starts one, which can fail with \c DBI:PGSQL:CONNECTION-ERROR without the key while the server
+    is not available.  Code that decides whether to repeat a transaction must therefore look for the key in the whole
+    chain of exceptions first.
+
+    A transaction with an unknown outcome may be executed again only if this does no harm when it was committed:
+    @code{.py}
+try {
+    ds.commit();
+} catch (hash<ExceptionInfo> ex) {
+    for (*hash<ExceptionInfo> e = ex; e; e = e.next) {
+        if (e.arg.commit_outcome_unknown) {
+            # check on the server whether the data is there before the transaction is executed again
+        }
+    }
+    rethrow;
+}
+    @endcode
+
 */

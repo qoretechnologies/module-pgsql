@@ -589,6 +589,10 @@ protected:
     bool session_tz_in_trans = false;
     //! a transaction was lost with its session and the loss has not been ended by commit() or rollback() yet
     bool tx_lost = false;
+    //! the server can have committed a statement on its own in the datasource's transaction, see partlyCommitted()
+    bool tx_partly_committed = false;
+    //! the last command was given to libpq while the connection was up, so the server can have received it
+    bool command_sent = false;
 
     // Dynamic extension type OIDs (discovered per-connection from pg_type)
     // 0 means the type is not available (extension not installed)
@@ -1028,6 +1032,52 @@ public:
     /** @return 0 for success, -1 if the sandbox refused the reconnect or the session could not be restored */
     DLLLOCAL int endLostTransaction(ExceptionSink* xsink);
 
+    //! returns true if the server commits a statement on its own, as it has no transaction open
+    /** Only the server's report counts, which must be read before the statement is sent: the datasource can believe that
+        it is in a transaction when the server is idle, as the core sends no BEGIN for an SQLStatement and for the
+        select methods (qore#9575)
+    */
+    DLLLOCAL bool statementCommits() const {
+        return pc && PQtransactionStatus(pc) == PQTRANS_IDLE;
+    }
+
+    //! records that the server can have committed a statement on its own in the datasource's transaction
+    /** The rollback of the transaction does not undo it, so until the transaction ends each exception has
+        PGSQL_COMMIT_OUTCOME_UNKNOWN.  In autocommit mode there is no such transaction
+    */
+    DLLLOCAL void setPartlyCommitted() {
+        if (!ds->getAutoCommit()) {
+            tx_partly_committed = true;
+        }
+    }
+
+    //! returns true if the server can have committed a part of the datasource's open transaction
+    DLLLOCAL bool partlyCommitted() const {
+        return tx_partly_committed && datasourceInTransaction();
+    }
+
+    //! returns true if the datasource counts as in a transaction, whatever the server reports
+    DLLLOCAL bool datasourceInTransaction() const {
+        return ds->isInTransaction() || ds->activeTransaction();
+    }
+
+    //! marks the current exception if the server can have committed a part of the datasource's open transaction
+    DLLLOCAL void markIfPartlyCommitted(ExceptionSink* xsink) const {
+        if (partlyCommitted()) {
+            markCommitOutcomeUnknown(xsink);
+        }
+    }
+
+    //! returns true if the datasource is in autocommit mode
+    DLLLOCAL bool autoCommit() const {
+        return ds->getAutoCommit();
+    }
+
+    //! returns true if the server can have received the last command, also if no answer to it was read
+    DLLLOCAL bool commandSent() const {
+        return command_sent;
+    }
+
     //! records that the transaction was lost with its session
     DLLLOCAL void setTransactionLost(bool lost) {
         tx_lost = lost;
@@ -1038,7 +1088,15 @@ public:
     DLLLOCAL QoreHashNode* getExceptionArg(const PGresult *res, ExceptionSink *xsink) const;
 
     DLLLOCAL void doLostConnectionError(bool in_trans, const PGresult *res, ExceptionSink* xsink) const;
-    DLLLOCAL void doLostCommitError(const PGresult *res, ExceptionSink* xsink) const;
+    //! raises the exception for a connection lost during a COMMIT or, with @a prepare, a PREPARE TRANSACTION
+    DLLLOCAL void doLostCommitError(bool prepare, const PGresult *res, ExceptionSink* xsink) const;
+
+    //! adds PGSQL_COMMIT_OUTCOME_UNKNOWN to the argument of the current exception and of those chained to it
+    /** Each has the key, as a caller can judge them one by one.  An exception can come from the core (ex: a cancelled
+        thread) and its argument cannot be changed there, so they are raised again with their codes and descriptions; an
+        argument that is not a hash is kept as the value of the key "arg"
+    */
+    DLLLOCAL static void markCommitOutcomeUnknown(ExceptionSink* xsink);
 
     //! Checks a reconnect that the driver makes itself (PQreset()) against the sandbox before it is made
     /** libpq reconnects without Datasource::open(), which checks a connection against the sandbox; the reconnect is
@@ -1147,8 +1205,13 @@ enum class QpgTxControl : unsigned char {
     Commit,
     //! a ROLLBACK that ends the whole transaction (not ROLLBACK TO SAVEPOINT or ROLLBACK PREPARED)
     Rollback,
+    //! PREPARE TRANSACTION
+    Prepare,
     Other,
 };
+
+//! The key in an exception's argument that says that the server may have committed; its value is always true
+#define PGSQL_COMMIT_OUTCOME_UNKNOWN "commit_outcome_unknown"
 
 class QorePgsqlStatement {
 protected:
@@ -1168,6 +1231,8 @@ protected:
     int array_size;
     //! true if the number of fractional digits of money values was read for the values bound
     bool money_frac_digits_read = false;
+    //! true if a select method of the datasource executes the statement, see recordCommitted()
+    bool select_method = false;
 
     DLLLOCAL QoreValue getValue(int row, int col, ExceptionSink *xsink);
     // returns 0 for OK, -1 for error
@@ -1180,10 +1245,31 @@ protected:
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
+    //! executes a command; an error after which the server may have committed is marked in the exception
     DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
+    //! records that the server can have committed the statement on its own
+    /** A select method starts no transaction of the datasource, so outside one its statement is no part of any, and a
+        record would mark the work of the next user of a pooled connection.  Any other statement is recorded also when
+        the datasource does not count as in a transaction yet: it does as soon as the driver returns
+    */
+    DLLLOCAL void recordCommitted() {
+        if (!select_method || conn->datasourceInTransaction()) {
+            conn->setPartlyCommitted();
+        }
+    }
+    //! executes a command for execIntern()
+    /** @param outcome_unknown set to true when an error is returned and the server may have committed: the command
+        commits, the server can have received it, and no answer says that it failed
+    */
+    DLLLOCAL int execCommand(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl, bool& outcome_unknown);
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
+    //! the statement is executed by a select method of the datasource, which starts no transaction
+    DLLLOCAL void setSelectMethod() {
+        select_method = true;
+    }
+
     DLLLOCAL static qore_pg_array_type_map_t array_type_map;
 
     DLLLOCAL QorePgsqlStatement(QorePGConnection *r_conn, const QoreEncoding *r_enc);

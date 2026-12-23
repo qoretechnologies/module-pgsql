@@ -194,19 +194,37 @@ static int qore_pgsql_bulk_load_begin(Datasource* ds, const QoreString* table, c
         const QoreHashNode* options, ExceptionSink* xsink) {
     QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
-    return pc->bulkLoadBegin(table, columns, options, xsink);
+    // read before the call: code of an observer can close the connection, which deletes this object
+    const bool partly_committed = pc->partlyCommitted();
+    int rc = pc->bulkLoadBegin(table, columns, options, xsink);
+    if (partly_committed) {
+        QorePGConnection::markCommitOutcomeUnknown(xsink);
+    }
+    return rc;
 }
 
 static int qore_pgsql_bulk_load_rows(Datasource* ds, const QoreHashNode* rows, ExceptionSink* xsink) {
     QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
-    return pc->bulkLoadRows(rows, xsink);
+    // read before the call: code of an observer can close the connection, which deletes this object
+    const bool partly_committed = pc->partlyCommitted();
+    int rc = pc->bulkLoadRows(rows, xsink);
+    if (partly_committed) {
+        QorePGConnection::markCommitOutcomeUnknown(xsink);
+    }
+    return rc;
 }
 
 static int qore_pgsql_bulk_load_end(Datasource* ds, bool success, ExceptionSink* xsink) {
     QorePGAbortGuard abort_guard(ds, xsink);
     QorePGConnection* pc = (QorePGConnection*)ds->getPrivateData();
-    return pc->bulkLoadEnd(success, xsink);
+    // read before the call: code of an observer can close the connection, which deletes this object
+    const bool partly_committed = pc->partlyCommitted();
+    int rc = pc->bulkLoadEnd(success, xsink);
+    if (partly_committed) {
+        QorePGConnection::markCommitOutcomeUnknown(xsink);
+    }
+    return rc;
 }
 #endif
 
