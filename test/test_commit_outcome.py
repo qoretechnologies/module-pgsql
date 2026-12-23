@@ -520,9 +520,9 @@ class CommitOutcomeTest(unittest.TestCase):
         result = self.probe(actions=['commit;', 'select 1/0 as a', 'rollback'])
         self.assertUnknown(result['errors'][1], 'DBI:PGSQL:ERROR')
         self.assertEqual([1], result['rows'])
-        # the server answers the COMMIT of a failed transaction with ROLLBACK
+        # the server answers the COMMIT of a failed transaction with ROLLBACK: an error, and the outcome is known
         result = self.probe(actions=['select 1/0 as a', 'commit;', 'select 1/0 as a', 'rollback'])
-        self.assertIsNone(result['errors'][1])
+        self.assertNotCommitted(result['errors'][1], 'DBI:PGSQL:COMMIT-ERROR')
         self.assertNotCommitted(result['errors'][2], 'DBI:PGSQL:ERROR')
         self.assertEqual([], result['rows'])
 
