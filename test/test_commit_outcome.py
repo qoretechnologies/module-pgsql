@@ -572,11 +572,24 @@ class CommitOutcomeTest(unittest.TestCase):
                     self.assertEqual([], result['rows'])
 
     def test_no_mark_when_nothing_was_committed(self):
+        # Qore 3.0 builds have both behaviours. Probe a deferred constraint failure on a healthy connection:
+        # since qore#9799 a second commit with no intervening work must report the failed commit.
+        refused = self.probe(rows=[1, 1], actions=['commit', 'commit'])
+        self.assertNotCommitted(refused['errors'][0], 'DBI:PGSQL:ERROR')
+        self.assertEqual('23505', refused['errors'][0]['arg']['alterr'])
+        self.assertEqual([], refused['rows'])
+        reports_failed_commit = refused['errors'][1] is not None
+        if reports_failed_commit:
+            self.assertNotCommitted(refused['errors'][1], 'DATASOURCE-COMMIT-ERROR')
+
         with self.subTest('lost at a statement; later calls raise until the transaction is ended'):
             result = self.probe(mode='drop', actions=['insert', 'insert', 'commit', 'commit'])
             for error in result['errors'][:3]:
                 self.assertNotCommitted(error)
-            self.assertIsNone(result['errors'][3])
+            if reports_failed_commit:
+                self.assertNotCommitted(result['errors'][3], 'DATASOURCE-COMMIT-ERROR')
+            else:
+                self.assertIsNone(result['errors'][3])
             self.assertEqual([], result['rows'])
         with self.subTest('a transaction cannot be started, or a plain query is lost, as the server is gone'):
             for cls in 'Datasource', 'DatasourcePool':
@@ -597,11 +610,6 @@ class CommitOutcomeTest(unittest.TestCase):
             self.assertEqual([], result['rows'])
         with self.subTest('lost at a savepoint'):
             self.assertNotCommitted(self.probe(mode='answer', actions=['savepoint a', 'rollback'])['errors'][0])
-        with self.subTest('the server refuses the commit'):
-            result = self.probe(rows=[1, 1], actions=['commit'])
-            self.assertNotCommitted(result['errors'][0], 'DBI:PGSQL:ERROR')
-            self.assertEqual('23505', result['errors'][0]['arg']['alterr'])
-            self.assertEqual([], result['rows'])
         with self.subTest('the server refuses a statement in autocommit mode'):
             result = self.probe(autocommit=True, actions=['select 1/0'])
             self.assertNotCommitted(result['errors'][0], 'DBI:PGSQL:ERROR')
