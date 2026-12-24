@@ -45,6 +45,8 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "tcp-user-timeout",
             "application-name",
             "connect-timeout",
+            "sslmode",
+            "sslrootcert",
         );
 
         #! the options whose values the name rule of the library masks in some versions of the library

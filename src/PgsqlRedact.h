@@ -253,6 +253,13 @@ static inline void add_hosts(secret_list_t& secrets, const char* host, int port)
     }
 }
 
+//! adds a file path or service name resolved by libpq; empty values are ignored
+static inline void add_path(secret_list_t& secrets, const char* path) {
+    if (path && *path) {
+        add_secret(secrets, path, SecretKind::Exact);
+    }
+}
+
 //! sorts the values, longer values first (redact() does not depend on the order; this keeps the list stable)
 static inline void sort_secrets(secret_list_t& secrets) {
     std::stable_sort(secrets.begin(), secrets.end(), [](const Secret& a, const Secret& b) {

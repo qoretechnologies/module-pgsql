@@ -31,6 +31,8 @@
 
 #include <atomic>
 #include <climits>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 #include <string>
 
@@ -465,6 +467,8 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_CONNECT_TIMEOUT     "connect-timeout"
 #define PGSQL_OPT_TCP_USER_TIMEOUT    "tcp-user-timeout"
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
+#define PGSQL_OPT_SSLMODE             "sslmode"
+#define PGSQL_OPT_SSLROOTCERT         "sslrootcert"
 
 // connection option defaults: TCP keepalives are enabled with an aggressive idle time so that
 // PostgreSQL promptly detects and reaps backends orphaned by an unclean client exit (otherwise idle
@@ -579,6 +583,11 @@ protected:
     // libpq application_name reported to the server (visible in pg_stat_activity.application_name);
     // empty means unset (libpq default applies)
     std::string opt_application_name;
+    // libpq sslmode ("disable", "allow", "prefer", "require", "verify-ca", "verify-full");
+    // empty means unset (libpq default / PGSSLMODE applies)
+    std::string opt_sslmode;
+    // libpq sslrootcert (path to trusted CA certificate file); empty means unset
+    std::string opt_sslrootcert;
 
     // true if the session's zone is set to session_tz on every connection: the "timezone" option, or without it the
     // zone of the Program that opened the connection, when that zone has a region name that the server knows
@@ -737,6 +746,80 @@ public:
         return 0;
     }
 
+    //! validates an sslmode option value and stores it in \a out
+    /** @return 0 for success, -1 if the value is unknown (exception raised)
+    */
+    DLLLOCAL static int parseSslModeOption(const QoreValue val, std::string& out, ExceptionSink* xsink) {
+        QoreStringValueHelper str(val);
+        const char* s = str->c_str();
+        if (!strcmp(s, "disable") || !strcmp(s, "allow") || !strcmp(s, "prefer")
+                || !strcmp(s, "require") || !strcmp(s, "verify-ca") || !strcmp(s, "verify-full")) {
+            out = s;
+            return 0;
+        }
+        xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "invalid '%s' value; valid values are: "
+            "'disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'", PGSQL_OPT_SSLMODE);
+        return -1;
+    }
+
+    //! validates an sslrootcert option value (including filesystem restrictions of its setter and readability)
+    /** @return 0 for success, -1 if invalid, unreadable, or denied by filesystem restrictions (exception raised)
+    */
+    DLLLOCAL static int parseSslRootCertOption(const Datasource* ds, const QoreValue val, std::string& out,
+            ExceptionSink* xsink) {
+        QoreStringValueHelper str(val);
+        if (str->empty()) {
+            xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "invalid '%s' value: path must not be empty",
+                PGSQL_OPT_SSLROOTCERT);
+            return -1;
+        }
+#ifdef HAVE_PQLIBVERSION
+        // libpq 16+ special keyword "system" uses the OS trust store rather than a file path on disk;
+        // before libpq 16 "system" is treated as a plain file name and must go through the checks below
+        if (!strcmp(str->c_str(), "system") && PQlibVersion() >= 160000) {
+            out = "system";
+            return 0;
+        }
+#endif
+#ifdef _QORE_HAS_DATASOURCE_OPTION_RESTRICTIONS
+        QoreModuleCommandRestrictions restrictions;
+        if (ds && ds->getOptionRestrictions(PGSQL_OPT_SSLROOTCERT, restrictions)) {
+            if (restrictions.hasAny(PO_NO_FILESYSTEM)) {
+                xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "option '%s' cannot be set by code with "
+                    "PO_NO_FILESYSTEM", PGSQL_OPT_SSLROOTCERT);
+                return -1;
+            }
+            ReferenceHolder<QoreSandboxManager> sm(ds->getOptionPolicyManagerRef(PGSQL_OPT_SSLROOTCERT), xsink);
+            if (sm && !sm->checkFilesystemAccess(str->c_str(), QSEC_READ, xsink)) {
+                return -1;
+            }
+        } else {
+            if (QoreModuleCommandRestrictions::getCallerRestrictions().hasAny(PO_NO_FILESYSTEM)) {
+                xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "option '%s' cannot be set by code with "
+                    "PO_NO_FILESYSTEM", PGSQL_OPT_SSLROOTCERT);
+                return -1;
+            }
+            QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+            if (smh && !smh->checkFilesystemAccess(str->c_str(), QSEC_READ, xsink)) {
+                return -1;
+            }
+        }
+#endif
+        struct stat st;
+        if (stat(str->c_str(), &st) != 0 || S_ISDIR(st.st_mode) || access(str->c_str(), R_OK) != 0) {
+            xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "option '%s' file cannot be read",
+                PGSQL_OPT_SSLROOTCERT);
+            return -1;
+        }
+        out = str->c_str();
+        return 0;
+    }
+
+    //! returns true if the given sslmode requires TLS encryption on TCP connections
+    DLLLOCAL static bool sslModeRequiresTls(const std::string& mode) {
+        return mode == "require" || mode == "verify-ca" || mode == "verify-full";
+    }
+
     DLLLOCAL int setOption(const char* opt, const QoreValue val, ExceptionSink* xsink) {
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
@@ -799,6 +882,12 @@ public:
             QoreStringValueHelper str(val);
             opt_application_name = str->c_str();
             return 0;
+        }
+        if (!strcasecmp(opt, PGSQL_OPT_SSLMODE)) {
+            return parseSslModeOption(val, opt_sslmode, xsink);
+        }
+        if (!strcasecmp(opt, PGSQL_OPT_SSLROOTCERT)) {
+            return parseSslRootCertOption(ds, val, opt_sslrootcert, xsink);
         }
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         assert(val.getType() == NT_STRING);
@@ -878,6 +967,18 @@ public:
             return static_cast<int64>(opt_tcp_user_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME))
             return new QoreStringNode(opt_application_name.c_str());
+        if (!strcasecmp(opt, PGSQL_OPT_SSLMODE)) {
+            if (!opt_sslmode.empty()) {
+                return new QoreStringNode(opt_sslmode);
+            }
+            return QoreValue();
+        }
+        if (!strcasecmp(opt, PGSQL_OPT_SSLROOTCERT)) {
+            if (!opt_sslrootcert.empty()) {
+                return new QoreStringNode(opt_sslrootcert);
+            }
+            return QoreValue();
+        }
 
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         // the option reports only a value it accepts, so a copy of the connection's configuration (ex:
