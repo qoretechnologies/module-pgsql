@@ -35,6 +35,7 @@
 #else
 #include <sys/socket.h>
 #include <poll.h>
+#include <pwd.h>
 #endif
 
 #include <string.h>
@@ -4387,8 +4388,61 @@ void QorePGConnection::initSecrets() {
         ds->getHostName(), ds->getPort());
 }
 
+// resolves the current user's home directory using the same rule as libpq's pqGetHomeDirectory():
+// getenv("HOME") when set and non-empty, otherwise getpwuid_r(geteuid(), ...); ignores all errors
+static std::string get_libpq_home_dir() {
+    if (const char* home = getenv("HOME"); home && *home) {
+        return home;
+    }
+#if !((defined _WIN32 || defined __WIN32__) && !defined __CYGWIN__)
+    long bufsize = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (bufsize <= 0) {
+        bufsize = 16384;
+    }
+    std::vector<char> buf(static_cast<size_t>(bufsize));
+    struct passwd pwd;
+    struct passwd* res = nullptr;
+    while (true) {
+        int rc = getpwuid_r(geteuid(), &pwd, buf.data(), buf.size(), &res);
+        if (rc == 0) {
+            if (res && res->pw_dir && *res->pw_dir) {
+                return res->pw_dir;
+            }
+            return "";
+        }
+        if (rc == ERANGE && buf.size() < 1024 * 1024) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        return "";
+    }
+#else
+    return "";
+#endif
+}
+
 void QorePGConnection::addConnectionSecrets() {
+    // configured CA certificate path (unless it is the libpq keyword "system")
+    if (!opt_sslrootcert.empty() && opt_sslrootcert != "system") {
+        qore_pgsql_redact::add_path(secrets, opt_sslrootcert.c_str());
+    }
+    // PGSERVICEFILE, PGSERVICE, and PGSYSCONFDIR/pg_service.conf can appear in libpq service-file errors even if
+    // PQconninfo() does not expose them
+    if (const char* sf = getenv("PGSERVICEFILE"); sf && *sf) {
+        qore_pgsql_redact::add_path(secrets, sf);
+    }
+    if (const char* svc = getenv("PGSERVICE"); svc && *svc) {
+        qore_pgsql_redact::add_path(secrets, svc);
+    }
+    if (const char* sysconfdir = getenv("PGSYSCONFDIR"); sysconfdir && *sysconfdir) {
+        qore_pgsql_redact::add_path(secrets, (std::string(sysconfdir) + "/pg_service.conf").c_str());
+    }
+    std::string home = get_libpq_home_dir();
+    if (!home.empty()) {
+        qore_pgsql_redact::add_path(secrets, (home + "/.pg_service.conf").c_str());
+    }
     if (!pc) {
+        qore_pgsql_redact::sort_secrets(secrets);
         return;
     }
     // the user name and the database that libpq used (ex: from PGUSER, or the system user name when none is
@@ -4403,6 +4457,68 @@ void QorePGConnection::addConnectionSecrets() {
         qore_pgsql_redact::add_name(secrets, v);
     }
     qore_pgsql_redact::add_password(secrets, PQpass(pc));
+    // file paths and service name that libpq resolved (from options, PG* env vars, service file, or defaults)
+    // and can include in connection error or warning messages (qore#9897)
+    bool has_sslrootcert = !opt_sslrootcert.empty();
+    bool has_sslcert = false;
+    bool has_sslkey = false;
+    bool has_sslcrl = false;
+    bool has_passfile = false;
+    if (PQconninfoOption* ci = PQconninfo(pc)) {
+        for (PQconninfoOption* opt = ci; opt->keyword; ++opt) {
+            if (!opt->val || !*opt->val) {
+                continue;
+            }
+            if (!strcmp(opt->keyword, "sslrootcert")) {
+                has_sslrootcert = true;
+                if (strcmp(opt->val, "system") != 0) {
+                    qore_pgsql_redact::add_path(secrets, opt->val);
+                }
+            } else if (!strcmp(opt->keyword, "sslcert")) {
+                has_sslcert = true;
+                qore_pgsql_redact::add_path(secrets, opt->val);
+            } else if (!strcmp(opt->keyword, "sslkey")) {
+                has_sslkey = true;
+                qore_pgsql_redact::add_path(secrets, opt->val);
+                // a key of an OpenSSL engine is given as "engine:key"; libpq shows the two parts separately, so both
+                // parts are masked
+                if (const char* key = strchr(opt->val, ':')) {
+                    qore_pgsql_redact::add_path(secrets, key + 1);
+                }
+            } else if (!strcmp(opt->keyword, "sslcrl")) {
+                has_sslcrl = true;
+                qore_pgsql_redact::add_path(secrets, opt->val);
+            } else if (!strcmp(opt->keyword, "sslcrldir") || !strcmp(opt->keyword, "sslkeylogfile")) {
+                qore_pgsql_redact::add_path(secrets, opt->val);
+            } else if (!strcmp(opt->keyword, "passfile")) {
+                has_passfile = true;
+                qore_pgsql_redact::add_path(secrets, opt->val);
+            } else if (!strcmp(opt->keyword, "servicefile") || !strcmp(opt->keyword, "service")) {
+                qore_pgsql_redact::add_path(secrets, opt->val);
+            }
+        }
+        PQconninfoFree(ci);
+    }
+    // when a TLS or password file option is not explicitly set, libpq falls back to paths under the user's home
+    // directory (HOME, or getpwuid_r() when HOME is unset or empty) without storing the expanded path in
+    // PQconninfo(pc); add those default paths so they are masked in libpq messages
+    if (!home.empty() && (!has_sslrootcert || !has_sslcert || !has_sslkey || !has_sslcrl || !has_passfile)) {
+        if (!has_sslrootcert) {
+            qore_pgsql_redact::add_path(secrets, (home + "/.postgresql/root.crt").c_str());
+        }
+        if (!has_sslcert) {
+            qore_pgsql_redact::add_path(secrets, (home + "/.postgresql/postgresql.crt").c_str());
+        }
+        if (!has_sslkey) {
+            qore_pgsql_redact::add_path(secrets, (home + "/.postgresql/postgresql.key").c_str());
+        }
+        if (!has_sslcrl) {
+            qore_pgsql_redact::add_path(secrets, (home + "/.postgresql/root.crl").c_str());
+        }
+        if (!has_passfile) {
+            qore_pgsql_redact::add_path(secrets, (home + "/.pgpass").c_str());
+        }
+    }
     qore_pgsql_redact::sort_secrets(secrets);
 }
 
@@ -4455,6 +4571,14 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
             if (!v.isNothing()) {
                 QoreStringValueHelper str(v);
                 opt_application_name = str->c_str();
+            }
+            v = opths->getKeyValue(PGSQL_OPT_SSLMODE);
+            if (!v.isNothing() && parseSslModeOption(v, opt_sslmode, xsink)) {
+                return;
+            }
+            v = opths->getKeyValue(PGSQL_OPT_SSLROOTCERT);
+            if (!v.isNothing() && parseSslRootCertOption(d, v, opt_sslrootcert, xsink)) {
+                return;
             }
             // the declared zone is validated before connecting and set on the session once connected
             v = opths->getKeyValue(DBI_OPT_TIMEZONE);
@@ -4511,6 +4635,21 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
         }
         conninfo.sprintf(" application_name='%s'", appname_esc.c_str());
     }
+    // TLS options: appended after all other parameters so they override PGSSLMODE/PGSSLROOTCERT,
+    // PGSERVICE, and any embedded connection-string parameters
+    if (!opt_sslmode.empty()) {
+        conninfo.sprintf(" sslmode='%s'", opt_sslmode.c_str());
+    }
+    if (!opt_sslrootcert.empty()) {
+        QoreString cert_esc;
+        for (const char* p = opt_sslrootcert.c_str(); *p; ++p) {
+            if (*p == '\\' || *p == '\'') {
+                cert_esc.concat('\\');
+            }
+            cert_esc.concat(*p);
+        }
+        conninfo.sprintf(" sslrootcert='%s'", cert_esc.c_str());
+    }
 
     pc = pgsql_connect_cancellable(conninfo.c_str(), opt_connect_timeout, xsink);
     // the values that libpq used, also from its environment or defaults, are masked in its messages too
@@ -4522,6 +4661,30 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
             doError(nullptr, xsink);
         }
         return;
+    }
+
+    // Defense-in-depth: verify that an sslmode requiring TLS was not lowered (for example by an
+    // embedded connection-string URI in dbname) on a TCP connection; check the socket family directly so
+    // abstract UNIX sockets ("@...") are recognized and host="/..." with hostaddr is still treated as TCP
+    if (sslModeRequiresTls(opt_sslmode)) {
+        bool is_unix_socket = false;
+#if !((defined _WIN32 || defined __WIN32__) && !defined __CYGWIN__)
+        int fd = PQsocket(pc);
+        if (fd >= 0) {
+            struct sockaddr_storage ss;
+            socklen_t slen = sizeof(ss);
+            if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&ss), &slen) == 0 && ss.ss_family == AF_UNIX) {
+                is_unix_socket = true;
+            }
+        }
+#endif
+        if (!is_unix_socket && !PQsslInUse(pc)) {
+            PQfinish(pc);
+            pc = nullptr;
+            xsink->raiseException("DBI:PGSQL:ERROR", "TLS was required by option '%s=%s' but the connection is not "
+                "encrypted", PGSQL_OPT_SSLMODE, opt_sslmode.c_str());
+            return;
+        }
     }
 
     const char* pstr;

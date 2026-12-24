@@ -4,6 +4,12 @@
 
     @tableofcontents
 
+    @section pgsql310 pgsql Driver Version 3.10
+    - added the \c "sslmode" and \c "sslrootcert" connection options to require TLS and verify the server certificate
+      and host name per datasource or pool, overriding \c PGSSLMODE and service-file settings, with filesystem policy
+      enforcement on \c "sslrootcert" (see @ref pgsqloptionsguide)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9897">qore issue 9897</a>)
+
     @section pgsql39 pgsql Driver Version 3.9
     - Datasource::commit() raises \c DBI:PGSQL:COMMIT-ERROR when the server rolls the transaction back because a
       statement of it had failed; it returned without an error before, although none of the work was stored.  To keep

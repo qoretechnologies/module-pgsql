@@ -139,8 +139,11 @@ if (exists event) {
     "****"</tt>, <tt>FATAL:  database "****" does not exist</tt>, <tt>could not translate host name "****" to
     address</tt>, or <tt>relation "****.t" does not exist</tt> for a schema named after the user.  The rest of the
     message and its \c SQLSTATE (the \c alterr key) are kept.  The user name and the database that libpq used when
-    the datasource gives none (from \c PGUSER or the system user name, for example) and a password from the
-    environment or the password file are masked as well.
+    the datasource gives none (from \c PGUSER or the system user name, for example), a password from the environment
+    or the password file, the libpq service name (\c service / \c PGSERVICE), and the file paths that libpq resolves
+    for TLS, password and service files (\c sslrootcert — except the keyword \c "system" — \c sslcert, \c sslkey,
+    \c sslcrl, \c sslcrldir, \c sslkeylogfile, \c passfile, \c servicefile / \c PGSERVICEFILE, and the default paths
+    under the account's home directory and \c PGSYSCONFDIR) are masked as well.
 
     How the values are matched:
     - every value is matched only as a whole name: the user name, the database and the password are not masked where
@@ -162,7 +165,8 @@ if (exists event) {
       that has both.  Messages are fixed, public templates, so masking a password such as \c password or \c 5432
       would show it to anyone who compares the message with its template.  libpq and the server do not show the
       password in their messages; it is masked where it can still occur, for example in SQL text that a message
-      repeats.
+      repeats;
+    - resolved file paths and the libpq service name are matched exactly as whole names.
 
     Limits:
     - a value that is a common word also masks that word where it stands alone in a message (for example, a user

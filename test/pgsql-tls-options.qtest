@@ -1,0 +1,1097 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+# test-platform: macos - TLS and sandbox filesystem checks for pgsql sslmode/sslrootcert options
+# test-loopback: localhost - verifies verify-full hostname check against CN=localhost on pinned-address path
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires FsUtil
+%requires Util
+%requires pgsql
+
+%exec-class PgsqlTlsOptionsTest
+
+class PgsqlTlsOptionsTest inherits QUnit::Test {
+    public {
+        const Driver = "pgsql";
+        const FixtureTimeout = 10s;
+        const TestSecret = "s3cr3t_pg_tls_pw_9897";
+        # PostgreSQL SSLRequest packet: int32 length = 8, int32 code = 80877103 (0x04d2162f)
+        const SslRequestPacket = <0000000804d2162f>;
+    }
+
+    private {
+        string tmp_dir;
+        string wrong_cert_path;
+        string wrong_key_path;
+        string other_ca_path;
+        string localhost_cert_path;
+        string localhost_key_path;
+        string expired_cert_path;
+        string expired_key_path;
+        bool have_openssl = False;
+    }
+
+    constructor() : QUnit::Test("PgsqlTlsOptionsTest", "1.0", \ARGV) {
+        addTestCase("driver registers sslmode and sslrootcert options", \testOptionRegistration());
+        addTestCase("invalid sslmode and sslrootcert values refused", \testInvalidOptions());
+        addTestCase("require and verify-full fail against server without TLS and never send password",
+            \testNoTlsServer());
+        addTestCase("sslmode option wins over PGSSLMODE, PGSERVICE, and embedded dbname params",
+            \testPrecedence());
+        addTestCase("sslrootcert enforces PO_NO_FILESYSTEM and SandboxManager filesystem policy",
+            \testSslRootCertFilesystemPolicy());
+        addTestCase("lent datasource and DatasourcePool refuse TLS option changes from sandboxed caller",
+            \testLentDatasourceTlsOptions());
+        addTestCase("verify-full, verify-ca, expired cert, missing CA, and pinned-address host check",
+            \testVerifyFullTlsServer());
+        addTestCase("sslrootcert path is masked in error messages",
+            \testSslRootCertPathRedaction());
+        addTestCase("abstract UNIX socket accepted with sslmode=require on Linux",
+            \testAbstractUnixSocket());
+        addTestCase("live PostgreSQL over localhost TCP: require, copy, reconnect, DatasourcePool, defaults",
+            \testLivePostgres());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tmp_dir = make_tmp_dir();
+        # Generate test certificates if openssl CLI is available
+        int rc = system("openssl version >/dev/null 2>&1");
+        if (rc == 0) {
+            wrong_cert_path = tmp_dir + "/wrong.crt";
+            wrong_key_path = tmp_dir + "/wrong.key";
+            other_ca_path = tmp_dir + "/other_ca.crt";
+            localhost_cert_path = tmp_dir + "/localhost.crt";
+            localhost_key_path = tmp_dir + "/localhost.key";
+            expired_cert_path = tmp_dir + "/expired.crt";
+            expired_key_path = tmp_dir + "/expired.key";
+            string other_key_path = tmp_dir + "/other_ca.key";
+
+            int r1 = system(sprintf(
+                "openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+                "-subj '/CN=wrong.example.test' -addext 'subjectAltName=DNS:wrong.example.test' >/dev/null 2>&1",
+                wrong_key_path, wrong_cert_path));
+            int r2 = system(sprintf(
+                "openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+                "-subj '/CN=unrelated-ca.example.test' >/dev/null 2>&1",
+                other_key_path, other_ca_path));
+            int r3 = system(sprintf(
+                "openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+                "-subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' >/dev/null 2>&1",
+                localhost_key_path, localhost_cert_path));
+            int r4 = system(sprintf(
+                "openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y "
+                "-not_before 20200101000000Z -not_after 20200102000000Z "
+                "-subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' >/dev/null 2>&1",
+                expired_key_path, expired_cert_path));
+            have_openssl = (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0);
+        }
+    }
+
+    globalTearDown() {
+        if (tmp_dir && is_dir(tmp_dir)) {
+            remove_tree(tmp_dir);
+        }
+    }
+
+    #! Starts a one-shot TCP listener that expects SSLRequest, answers 'N', and reports whether any further bytes arrived
+    static hash<auto> startNoTlsListener() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        int port = srv.getSocketInfo().port;
+        Queue result();
+        background sub () {
+            on_exit srv.close();
+            try {
+                *Socket peer = srv.accept(FixtureTimeout);
+                if (!peer) {
+                    result.push({"connected": False});
+                    return;
+                }
+                on_exit {
+                    try { peer.shutdown(); } catch () {}
+                    peer.close();
+                }
+                binary req = peer.recvBinary(8, FixtureTimeout);
+                bool is_ssl_req = (req == SslRequestPacket);
+                peer.send("N");
+                # Wait briefly for client to close (or send plaintext startup packet if TLS was not required)
+                binary trailing = binary();
+                try {
+                    if (peer.isDataAvailable(250ms)) {
+                        trailing = peer.recvBinary(0, 250ms);
+                    }
+                } catch () {
+                }
+                result.push({
+                    "connected": True,
+                    "ssl_req": is_ssl_req,
+                    "trailing_bytes": trailing.size(),
+                    "saw_secret": trailing.toString("ISO-8859-1").find(TestSecret) >= 0,
+                });
+            } catch (hash<ExceptionInfo> ex) {
+                result.push({"connected": True, "err": ex.err, "desc": ex.desc});
+            }
+        }();
+        return {"port": port, "result": result};
+    }
+
+    testOptionRegistration() {
+        hash<auto> opts = dbi_get_driver_options(Driver);
+        assertTrue(opts.hasKey("sslmode"), "sslmode is in driver options");
+        assertTrue(opts.hasKey("sslrootcert"), "sslrootcert is in driver options");
+        assertEq("string", opts.sslmode.type, "sslmode type is string");
+        assertEq("string", opts.sslrootcert.type, "sslrootcert type is string");
+%ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
+        assertFalse(opts.sslmode.sensitive, "sslmode is not sensitive");
+        assertTrue(opts.sslmode.showable, "sslmode is showable");
+        assertFalse(opts.sslrootcert.sensitive, "sslrootcert is not sensitive");
+        assertTrue(opts.sslrootcert.showable, "sslrootcert is showable");
+%endif
+    }
+
+    testInvalidOptions() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        on_exit srv.close();
+        int port = srv.getSocketInfo().port;
+
+        foreach string bad in (("", "required", "REQUIRE", "on", "true", "verify", "verify_full")) {
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": port,
+                "options": {"sslmode": bad, "connect-timeout": 2},
+            });
+            bool threw = False;
+            try {
+                ds.open();
+            } catch (hash<ExceptionInfo> ex) {
+                threw = True;
+                assertEq("DBI:PGSQL-OPTION-ERROR", ex.err, sprintf("bad sslmode %y raises DBI:PGSQL-OPTION-ERROR", bad));
+                assertTrue(ex.desc.find(TestSecret) < 0, "error text contains no password");
+            }
+            assertTrue(threw, sprintf("bad sslmode %y failed", bad));
+            assertFalse(srv.isDataAvailable(0), sprintf("bad sslmode %y did not connect", bad));
+        }
+
+        # Empty sslrootcert must also be refused before connecting
+        {
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": port,
+                "options": {"sslmode": "verify-full", "sslrootcert": "", "connect-timeout": 2},
+            });
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.open());
+            assertFalse(srv.isDataAvailable(0), "empty sslrootcert did not connect");
+        }
+
+        # DatasourcePool rejects invalid sslmode immediately
+        assertThrows("DBI:PGSQL-OPTION-ERROR", sub () {
+            DatasourcePool pool({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": port,
+                "options": {"sslmode": "bogus", "connect-timeout": 2},
+            });
+        });
+    }
+
+    testNoTlsServer() {
+        foreach string mode in (("require", "verify-ca", "verify-full")) {
+            hash<auto> l = startNoTlsListener();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": mode, "connect-timeout": 5},
+            });
+            bool threw = False;
+            try {
+                ds.open();
+            } catch (hash<ExceptionInfo> ex) {
+                threw = True;
+                assertEq("DBI:PGSQL:ERROR", ex.err, sprintf("mode=%s fails with DBI:PGSQL:ERROR", mode));
+                assertTrue(ex.desc.find(TestSecret) < 0, sprintf("mode=%s error hides password", mode));
+            }
+            assertTrue(threw, sprintf("mode=%s rejected non-TLS server", mode));
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.connected, sprintf("mode=%s connected to test server", mode));
+            assertTrue(srv_res.ssl_req, sprintf("mode=%s sent SSLRequest", mode));
+            assertEq(0, srv_res.trailing_bytes, sprintf("mode=%s sent no plaintext bytes after 'N'", mode));
+            assertFalse(srv_res.saw_secret, sprintf("mode=%s never sent password in plaintext", mode));
+        }
+    }
+
+    testPrecedence() {
+        *string old_sslmode = ENV.PGSSLMODE;
+        *string old_service = ENV.PGSERVICE;
+        *string old_servicefile = ENV.PGSERVICEFILE;
+        on_exit {
+            if (exists old_sslmode) { ENV.PGSSLMODE = old_sslmode; } else { delete ENV.PGSSLMODE; }
+            if (exists old_service) { ENV.PGSERVICE = old_service; } else { delete ENV.PGSERVICE; }
+            if (exists old_servicefile) { ENV.PGSERVICEFILE = old_servicefile; } else { delete ENV.PGSERVICEFILE; }
+        }
+
+        # 1. Option sslmode=require wins over PGSSLMODE=disable
+        {
+            ENV.PGSSLMODE = "disable";
+            hash<auto> l = startNoTlsListener();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "require", "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open());
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, "sslmode=require overrode PGSSLMODE=disable");
+            assertEq(0, srv_res.trailing_bytes, "no plaintext bytes sent with PGSSLMODE=disable");
+            assertFalse(srv_res.saw_secret, "password not sent with PGSSLMODE=disable");
+        }
+
+        # 2. Option sslmode=require wins over PGSERVICE with sslmode=disable
+        {
+            delete ENV.PGSSLMODE;
+            string svc_file = tmp_dir + "/pg_service.conf";
+            File f();
+            f.open2(svc_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("[tls_downgrade_test]\nsslmode=disable\n");
+            f.close();
+            ENV.PGSERVICEFILE = svc_file;
+            ENV.PGSERVICE = "tls_downgrade_test";
+
+            hash<auto> l = startNoTlsListener();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "require", "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open());
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, "sslmode=require overrode PGSERVICE sslmode=disable");
+            assertEq(0, srv_res.trailing_bytes, "no plaintext bytes sent with PGSERVICE sslmode=disable");
+            assertFalse(srv_res.saw_secret, "password not sent with PGSERVICE sslmode=disable");
+            delete ENV.PGSERVICE;
+            delete ENV.PGSERVICEFILE;
+        }
+
+        # 3. Option sslmode=require cannot be lowered by embedded connection-string part in dbname
+        foreach string embedded_db in ((
+            "dbname=testdb sslmode=disable",
+            sprintf("postgresql://127.0.0.1:%d/testdb?sslmode=disable", 1),
+        )) {
+            hash<auto> l = startNoTlsListener();
+            string db_val = embedded_db =~ /127\.0\.0\.1:1\//
+                ? sprintf("postgresql://127.0.0.1:%d/testdb?sslmode=disable", l.port)
+                : embedded_db;
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": db_val,
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "require", "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open());
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, sprintf("sslmode=require cannot be lowered by embedded dbname %y", db_val));
+            assertEq(0, srv_res.trailing_bytes, "no plaintext bytes sent with embedded dbname param");
+            assertFalse(srv_res.saw_secret, "password not sent with embedded dbname param");
+        }
+    }
+
+    testSslRootCertFilesystemPolicy() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        on_exit srv.close();
+        int port = srv.getSocketInfo().port;
+
+        string cert_path = tmp_dir + "/dummy_ca.crt";
+        {
+            File f();
+            f.open2(cert_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("not a cert\n");
+            f.close();
+        }
+
+        # 1. PO_NO_FILESYSTEM caller sets sslrootcert; trusted host opens -> FILESYSTEM-ACCESS-DENIED
+        {
+            Program p(PO_NO_FILESYSTEM);
+            p.loadModule(Driver);
+            p.parse("%modern
+nothing sub set_cert(Datasource ds, string path) {
+    ds.setOption(\"sslrootcert\", path);
+}
+", "no-fs");
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": port,
+                "options": {"sslmode": "verify-full", "connect-timeout": 2},
+            });
+            p.callFunction("set_cert", ds, cert_path);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \ds.open());
+            assertFalse(srv.isDataAvailable(0), "PO_NO_FILESYSTEM denied before connecting");
+        }
+
+        # 2. SandboxManager denying filesystem reads sets sslrootcert on its own datasource (raw datasource allowed)
+        {
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(False);
+            sm.setNetworkDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+            sm.setRawDatasourcePolicy(True);
+%endif
+            Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+            p.loadModule(Driver);
+            p.parse("%modern
+nothing sub set_cert(Datasource ds, string path) {
+    ds.setOption(\"sslrootcert\", path);
+}
+", "fs-denied");
+            p.setSandboxManager(sm);
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": port,
+                "options": {"sslmode": "verify-full", "connect-timeout": 2},
+            });
+            p.callFunction("set_cert", ds, cert_path);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \ds.open());
+            assertFalse(srv.isDataAvailable(0), "sandbox filesystem policy denied before connecting");
+        }
+    }
+
+    testLentDatasourceTlsOptions() {
+        # A sandboxed caller without raw-datasource permission must not change sslmode or sslrootcert
+        # on a lent Datasource (QDBI_OPT_DESTINATION)
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.setFilesystemDefaultPolicy(True);
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule(Driver);
+        p.parse("%modern
+nothing sub set_opt(AbstractDatasource ds, string opt, auto val) {
+    ds.setOption(opt, val);
+}
+DatasourcePool sub make_pool(int port, string ca_path) {
+    return new DatasourcePool({
+        \"type\": \"pgsql\",
+        \"user\": \"testuser\",
+        \"pass\": \"secret\",
+        \"db\": \"testdb\",
+        \"host\": \"127.0.0.1\",
+        \"port\": port,
+        \"min\": 1,
+        \"max\": 1,
+        \"options\": {\"sslmode\": \"disable\", \"sslrootcert\": ca_path, \"connect-timeout\": 5},
+    });
+}
+", "lent-tls");
+        p.setSandboxManager(sm);
+
+        string ca_path = tmp_dir + "/lent_ca.crt";
+        {
+            File f();
+            f.open2(ca_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("dummy\n");
+            f.close();
+        }
+
+        hash<auto> l = startNoTlsListener();
+        Datasource ds({
+            "type": Driver,
+            "user": "testuser",
+            "pass": TestSecret,
+            "db": "testdb",
+            "host": "127.0.0.1",
+            "port": l.port,
+            "options": {"sslmode": "verify-full", "sslrootcert": ca_path, "connect-timeout": 5},
+        });
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("set_opt", ds, "sslmode", "disable"));
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("set_opt", ds, "sslmode", "prefer"));
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("set_opt", ds, "sslmode", NOTHING));
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("set_opt", ds, "sslrootcert", ca_path));
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("set_opt", ds, "sslrootcert", NOTHING));
+
+        # Control: non-destination option is still permitted on the lent datasource
+        p.callFunction("set_opt", ds, "timezone", "UTC");
+        assertEq("UTC", ds.getOptionHash().timezone);
+
+        # Host open() still enforces verify-full (refuses non-TLS server, never sends password)
+        assertThrows("DBI:PGSQL:ERROR", \ds.open());
+        hash<auto> srv_res = l.result.get(FixtureTimeout);
+        assertTrue(srv_res.ssl_req, "lent datasource still sent SSLRequest after denied sandbox changes");
+        assertEq(0, srv_res.trailing_bytes, "lent datasource sent 0 plaintext bytes");
+        assertFalse(srv_res.saw_secret, "lent datasource never sent password in clear text");
+
+        # Same sandboxed caller cannot construct its own DatasourcePool with custom TLS options
+        assertThrows("DATASOURCE-ACCESS-DENIED", \p.callFunction(), ("make_pool", l.port, ca_path));
+
+        # Control: host itself can change sslmode and sslrootcert on its own datasource
+        ds.setOption("sslmode", "require");
+        assertEq("require", ds.getOptionHash().sslmode);
+        ds.setOption("sslrootcert", NOTHING);
+        assertEq(NOTHING, ds.getOptionHash().sslrootcert);
+
+        # Control: sandboxed caller with raw-datasource permission can change sslmode and sslrootcert,
+        # and because they are destination options, doing so subjects open() to its network policy
+        SandboxManager sm_raw();
+        sm_raw.setNetworkDefaultPolicy(True);
+        sm_raw.addNetworkDeniedIPRange("127.0.0.0/8");
+        sm_raw.setFilesystemDefaultPolicy(True);
+        sm_raw.setRawDatasourcePolicy(True);
+        Program p_raw(PO_NO_CHILD_PO_RESTRICTIONS);
+        p_raw.loadModule(Driver);
+        p_raw.parse("%modern
+nothing sub set_opt(AbstractDatasource ds, string opt, auto val) {
+    ds.setOption(opt, val);
+}
+", "lent-tls-raw");
+        p_raw.setSandboxManager(sm_raw);
+        p_raw.callFunction("set_opt", ds, "sslmode", "verify-ca");
+        assertEq("verify-ca", ds.getOptionHash().sslmode);
+        p_raw.callFunction("set_opt", ds, "sslrootcert", ca_path);
+        assertEq(ca_path, ds.getOptionHash().sslrootcert);
+        assertThrows("NETWORK-ACCESS-DENIED", \ds.open());
+    }
+
+    #! Starts a one-shot TLS listener that answers 'S' to SSLRequest and upgrades to TLS with cert/key
+    static hash<auto> startTlsListener(string cert_path, string key_path) {
+        SSLCertificate cert(ReadOnlyFile::readTextFile(cert_path));
+        SSLPrivateKey key(ReadOnlyFile::readTextFile(key_path));
+        Socket srv();
+        srv.setCertificate(cert);
+        srv.setPrivateKey(key);
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        int port = srv.getSocketInfo().port;
+        Queue result();
+        background sub () {
+            on_exit srv.close();
+            try {
+                *Socket peer = srv.accept(FixtureTimeout);
+                if (!peer) {
+                    result.push({"connected": False});
+                    return;
+                }
+                on_exit {
+                    try { peer.shutdown(); } catch () {}
+                    peer.close();
+                }
+                binary req = peer.recvBinary(8, FixtureTimeout);
+                if (req != SslRequestPacket) {
+                    result.push({"connected": True, "ssl_req": False});
+                    return;
+                }
+                peer.send("S");
+                bool tls_ok = False;
+                bool startup_received = False;
+                try {
+                    peer.upgradeServerToSSL(FixtureTimeout);
+                    tls_ok = True;
+                    # Read startup packet if client accepted our cert and proceeded
+                    if (peer.isDataAvailable(500ms)) {
+                        binary startup = peer.recvBinary(0, 500ms);
+                        startup_received = startup.size() > 0;
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    # Client rejected cert during TLS handshake
+                }
+                result.push({
+                    "connected": True,
+                    "ssl_req": True,
+                    "tls_ok": tls_ok,
+                    "startup_received": startup_received,
+                });
+            } catch (hash<ExceptionInfo> ex) {
+                result.push({"connected": True, "err": ex.err, "desc": ex.desc});
+            }
+        }();
+        return {"port": port, "result": result};
+    }
+
+    testVerifyFullTlsServer() {
+        if (!have_openssl) {
+            testSkip("openssl CLI not available to generate test certificates");
+        }
+
+        # 1. verify-full with wrong CA cert -> refused during TLS handshake
+        {
+            hash<auto> l = startTlsListener(wrong_cert_path, wrong_key_path);
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "verify-full", "sslrootcert": other_ca_path, "connect-timeout": 5},
+            });
+            bool threw = False;
+            try {
+                ds.open();
+            } catch (hash<ExceptionInfo> ex) {
+                threw = True;
+                assertEq("DBI:PGSQL:ERROR", ex.err, "wrong CA raises DBI:PGSQL:ERROR");
+                assertTrue(ex.desc.find(TestSecret) < 0, "wrong CA error hides password");
+            }
+            assertTrue(threw, "verify-full rejected untrusted CA");
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, "wrong CA sent SSLRequest");
+            assertFalse(srv_res.startup_received, "wrong CA never sent PG startup/password");
+        }
+
+        # 2. verify-full with trusted CA but wrong hostname (127.0.0.1 vs CN=wrong.example.test) -> refused
+        {
+            hash<auto> l = startTlsListener(wrong_cert_path, wrong_key_path);
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "verify-full", "sslrootcert": wrong_cert_path, "connect-timeout": 5},
+            });
+            bool threw = False;
+            try {
+                ds.open();
+            } catch (hash<ExceptionInfo> ex) {
+                threw = True;
+                assertEq("DBI:PGSQL:ERROR", ex.err, "wrong hostname raises DBI:PGSQL:ERROR");
+                assertTrue(ex.desc.find(TestSecret) < 0, "wrong hostname error hides password");
+            }
+            assertTrue(threw, "verify-full rejected hostname mismatch");
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, "wrong hostname sent SSLRequest");
+            assertFalse(srv_res.startup_received, "wrong hostname never sent PG startup/password");
+        }
+
+        # 3. Sandboxed pinned-address path (host=localhost, hostaddr=127.0.0.1):
+        #    verify-full MUST check certificate against "localhost" (host), not drop host when pinning hostaddr
+        {
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+            sm.setRawDatasourcePolicy(True);
+%endif
+            Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+            p.loadModule(Driver);
+            p.parse("%modern
+Datasource sub make_ds(string host, int port, string cert) {
+    return new Datasource({
+        \"type\": \"pgsql\",
+        \"user\": \"testuser\",
+        \"pass\": \"s3cr3t_pg_tls_pw_9897\",
+        \"db\": \"testdb\",
+        \"host\": host,
+        \"port\": port,
+        \"options\": {\"sslmode\": \"verify-full\", \"sslrootcert\": cert, \"connect-timeout\": 5},
+    });
+}
+", "pinned-tls");
+            p.setSandboxManager(sm);
+
+            # 3a. Matching CN=localhost cert -> TLS succeeds and PG startup packet is sent!
+            {
+                hash<auto> l = startTlsListener(localhost_cert_path, localhost_key_path);
+                Datasource ds = p.callFunction("make_ds", "localhost", l.port, localhost_cert_path);
+                # Fails after TLS because our listener closes without speaking PG auth, which proves TLS succeeded!
+                assertThrows("DBI:PGSQL:ERROR", \ds.open());
+                hash<auto> srv_res = l.result.get(FixtureTimeout);
+                assertTrue(srv_res.tls_ok, "pinned-address verify-full TLS handshake succeeded for CN=localhost");
+                assertTrue(srv_res.startup_received, "pinned-address verify-full sent PG startup after CN=localhost verified");
+            }
+
+            # 3b. Mismatched CN=wrong.example.test cert -> verify-full fails before PG startup!
+            {
+                hash<auto> l = startTlsListener(wrong_cert_path, wrong_key_path);
+                Datasource ds = p.callFunction("make_ds", "localhost", l.port, wrong_cert_path);
+                assertThrows("DBI:PGSQL:ERROR", \ds.open());
+                hash<auto> srv_res = l.result.get(FixtureTimeout);
+                assertFalse(srv_res.startup_received, "pinned-address verify-full rejected CN=wrong.example.test for host=localhost");
+            }
+        }
+
+        # 4. sslmode=require with a missing sslrootcert file fails before connecting with DBI:PGSQL-OPTION-ERROR
+        {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": srv.getSocketInfo().port,
+                "options": {"sslmode": "require", "sslrootcert": tmp_dir + "/no-such-ca.pem", "connect-timeout": 2},
+            });
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.open());
+            assertFalse(srv.isDataAvailable(0), "missing sslrootcert refused before connecting");
+        }
+
+        # 5. verify-full with expired certificate -> refused before PG startup
+        {
+            hash<auto> l = startTlsListener(expired_cert_path, expired_key_path);
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "localhost",
+                "port": l.port,
+                "options": {"sslmode": "verify-full", "sslrootcert": expired_cert_path, "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open());
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.ssl_req, "expired cert sent SSLRequest");
+            assertFalse(srv_res.startup_received, "expired cert rejected before PG startup");
+        }
+
+        # 6. verify-ca: wrong hostname accepted (TLS succeeds), foreign CA refused
+        {
+            hash<auto> l1 = startTlsListener(wrong_cert_path, wrong_key_path);
+            Datasource ds1({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l1.port,
+                "options": {"sslmode": "verify-ca", "sslrootcert": wrong_cert_path, "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds1.open());
+            hash<auto> r1 = l1.result.get(FixtureTimeout);
+            assertTrue(r1.tls_ok, "verify-ca accepted trusted CA despite wrong hostname");
+            assertTrue(r1.startup_received, "verify-ca proceeded to PG startup");
+
+            hash<auto> l2 = startTlsListener(wrong_cert_path, wrong_key_path);
+            Datasource ds2({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l2.port,
+                "options": {"sslmode": "verify-ca", "sslrootcert": other_ca_path, "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds2.open());
+            hash<auto> r2 = l2.result.get(FixtureTimeout);
+            assertFalse(r2.startup_received, "verify-ca rejected foreign CA before PG startup");
+        }
+
+        # 7. verify-full without sslrootcert against self-signed server -> refused
+        {
+            hash<auto> l = startTlsListener(localhost_cert_path, localhost_key_path);
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "localhost",
+                "port": l.port,
+                "options": {"sslmode": "verify-full", "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open());
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertFalse(srv_res.startup_received, "verify-full without sslrootcert rejected self-signed cert");
+        }
+
+        # 8. sslrootcert="system": libpq 16+ uses the OS trust store (accepted without a disk file, even
+        # under PO_NO_FILESYSTEM, and rejects an untrusted self-signed cert); libpq < 16 treats "system"
+        # as a plain file path and rejects it before connecting with DBI:PGSQL-OPTION-ERROR
+        {
+            Datasource ver_ds({"type": Driver, "user": "u", "pass": "p", "db": "d"});
+            int libpq_ver = PGSQL_HAVE_GETCLIENTVERSION ? ver_ds.getClientVersion() : 0;
+            if (libpq_ver >= 160000) {
+                hash<auto> l = startTlsListener(localhost_cert_path, localhost_key_path);
+                Program p(PO_NO_FILESYSTEM | PO_NO_CHILD_PO_RESTRICTIONS);
+                p.loadModule(Driver);
+                p.parse("%modern
+nothing sub set_sys_cert(Datasource ds) {
+    ds.setOption(\"sslrootcert\", \"system\");
+}
+", "sys-cert-po");
+                Datasource ds({
+                    "type": Driver,
+                    "user": "testuser",
+                    "pass": TestSecret,
+                    "db": "testdb",
+                    "host": "localhost",
+                    "port": l.port,
+                    "options": {"sslmode": "verify-full", "connect-timeout": 5},
+                });
+                p.callFunction("set_sys_cert", ds);
+                assertEq("system", ds.getOptionHash().sslrootcert);
+                assertThrows("DBI:PGSQL:ERROR", \ds.open());
+                hash<auto> srv_res = l.result.get(FixtureTimeout);
+                assertTrue(srv_res.ssl_req, "sslrootcert=system sent SSLRequest on libpq 16+");
+                assertFalse(srv_res.startup_received, "sslrootcert=system rejected self-signed cert");
+            } else {
+                Socket srv();
+                srv.bind("127.0.0.1:0", True);
+                srv.listen();
+                on_exit srv.close();
+                Datasource ds({
+                    "type": Driver,
+                    "user": "testuser",
+                    "pass": TestSecret,
+                    "db": "testdb",
+                    "host": "127.0.0.1",
+                    "port": srv.getSocketInfo().port,
+                    "options": {"sslmode": "require", "sslrootcert": "system", "connect-timeout": 2},
+                });
+                assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.open());
+                assertFalse(srv.isDataAvailable(0), "sslrootcert=system treated as file path on libpq < 16");
+            }
+        }
+    }
+
+    #! Starts a one-shot TCP listener that accepts SSLRequest ('S') and closes after TLS ClientHello or error
+    static hash<auto> startSslAcceptListener() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        int port = srv.getSocketInfo().port;
+        Queue done();
+        background sub () {
+            on_exit {
+                srv.close();
+                done.push(True);
+            }
+            try {
+                *Socket peer = srv.accept(FixtureTimeout);
+                if (!peer) {
+                    return;
+                }
+                on_exit {
+                    try { peer.shutdown(); } catch () {}
+                    peer.close();
+                }
+                binary req = peer.recvBinary(8, FixtureTimeout);
+                if (req == SslRequestPacket) {
+                    peer.send("S");
+                    try { peer.recvBinary(1, 500ms); } catch () {}
+                }
+            } catch () {
+            }
+        }();
+        return {"port": port, "done": done, "stop": sub () { try { srv.close(); } catch () {} }};
+    }
+
+    testSslRootCertPathRedaction() {
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.setNetworkDefaultPolicy(False);
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule(Driver);
+        p.parse("%modern
+*string sub try_open(AbstractDatasource ds) {
+    try {
+        ds.open();
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + \": \" + ex.desc;
+    }
+    return NOTHING;
+}
+", "redact-ca");
+        p.setSandboxManager(sm);
+
+        code check_redacted = sub (string label, *string err, list<string> forbidden) {
+            assertEq(True, exists err && err =~ /^DBI:PGSQL(?::|-OPTION-)ERROR:/,
+                label + ": expected DBI:PGSQL:ERROR or DBI:PGSQL-OPTION-ERROR, got " + sprintf("%y", err));
+            foreach string secret in (forbidden) {
+                assertEq(-1, err.find(secret), sprintf("%s: error must not contain %y (got %y)", label, secret, err));
+            }
+        };
+
+        # 1. Lent Datasource with corrupt CA file: both sandboxed caller and host get redacted error
+        {
+            string corrupt_ca = tmp_dir + "/secret_ca_corrupt_9897.pem";
+            File f();
+            f.open2(corrupt_ca, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("not a valid pem certificate\n");
+            f.close();
+
+            foreach bool as_sandbox in ((True, False)) {
+                hash<auto> l = startSslAcceptListener();
+                on_exit { l.stop(); l.done.get(FixtureTimeout); }
+                Datasource ds({
+                    "type": Driver,
+                    "user": "testuser",
+                    "pass": TestSecret,
+                    "db": "testdb",
+                    "host": "127.0.0.1",
+                    "port": l.port,
+                    "options": {"sslmode": "verify-full", "sslrootcert": corrupt_ca, "connect-timeout": 5},
+                });
+                *string err;
+                if (as_sandbox) {
+                    err = p.callFunction("try_open", ds);
+                } else {
+                    try { ds.open(); } catch (hash<ExceptionInfo> ex) { err = ex.err + ": " + ex.desc; }
+                }
+                check_redacted(as_sandbox ? "corrupt CA (sandboxed)" : "corrupt CA (host)", err,
+                    (corrupt_ca, "secret_ca_corrupt_9897", tmp_dir));
+                assertTrue(err.find("****") >= 0, "corrupt CA error contains mask");
+            }
+        }
+
+        # 2. Lent Datasource with CA file removed after setOption()
+        {
+            string removed_ca = tmp_dir + "/secret_ca_removed_9897.pem";
+            foreach bool as_sandbox in ((True, False)) {
+                File f();
+                f.open2(removed_ca, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                f.write("dummy\n");
+                f.close();
+
+                hash<auto> l = startSslAcceptListener();
+                on_exit { l.stop(); l.done.get(FixtureTimeout); }
+                Datasource ds({
+                    "type": Driver,
+                    "user": "testuser",
+                    "pass": TestSecret,
+                    "db": "testdb",
+                    "host": "127.0.0.1",
+                    "port": l.port,
+                    "options": {"sslmode": "verify-full", "connect-timeout": 5},
+                });
+                ds.setOption("sslrootcert", removed_ca);
+                unlink(removed_ca);
+                *string err;
+                if (as_sandbox) {
+                    err = p.callFunction("try_open", ds);
+                } else {
+                    try { ds.open(); } catch (hash<ExceptionInfo> ex) { err = ex.err + ": " + ex.desc; }
+                }
+                check_redacted(as_sandbox ? "removed CA (sandboxed)" : "removed CA (host)", err,
+                    (removed_ca, "secret_ca_removed_9897", tmp_dir));
+            }
+        }
+    }
+
+    testAbstractUnixSocket() {
+        # On Linux with libpq >= 14, an abstract UNIX socket ("@...") is AF_UNIX and must not be rejected as
+        # unencrypted TCP under sslmode=require
+        if (PlatformOS != "Linux" || !system("python3 -c 'import socket' >/dev/null 2>&1") == 0) {
+            testSkip("requires Linux and python3 for abstract UNIX socket stand-in");
+        }
+        int port = 15432 + (getpid() % 10000);
+        string abs_dir = sprintf("@/tmp/qore-pg-abs-%d", getpid());
+        string abs_addr = sprintf("/tmp/qore-pg-abs-%d/.s.PGSQL.%d", getpid(), port);
+        string ready_file = tmp_dir + "/abs_ready";
+        # Minimal PostgreSQL v3 stand-in on an abstract AF_UNIX socket: accepts startup packet, replies
+        # AuthenticationOk + ParameterStatus(integer_datetimes=on) + ParameterStatus(server_version=16.0) +
+        # ReadyForQuery, and handles the initial connection setup
+        string py = sprintf("import socket, struct, sys\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind('\\0' + %y)\n"
+            "s.listen(1)\n"
+            "open(%y, 'w').write('ok')\n"
+            "s.settimeout(5.0)\n"
+            "try:\n"
+            "    c, _ = s.accept()\n"
+            "    c.settimeout(5.0)\n"
+            "    hdr = c.recv(8)\n"
+            "    if len(hdr) == 8:\n"
+            "        length = struct.unpack('!I', hdr[:4])[0]\n"
+            "        if length > 8: c.recv(length - 8)\n"
+            "        def ps(k, v):\n"
+            "            body = k.encode() + b'\\0' + v.encode() + b'\\0'\n"
+            "            return b'S' + struct.pack('!I', len(body) + 4) + body\n"
+        "        c.sendall(b'R' + struct.pack('!II', 8, 0)\n"
+        "            + ps('integer_datetimes', 'on')\n"
+        "            + ps('server_version', '16.0')\n"
+        "            + ps('client_encoding', 'UTF8')\n"
+        "            + b'Z' + struct.pack('!I', 5) + b'I')\n"
+        "        while True:\n"
+        "            mtype = c.recv(1)\n"
+        "            if not mtype or mtype == b'X':\n"
+        "                break\n"
+        "            mlen_b = c.recv(4)\n"
+        "            if len(mlen_b) < 4:\n"
+        "                break\n"
+        "            mlen = struct.unpack('!I', mlen_b)[0] - 4\n"
+        "            while mlen > 0:\n"
+        "                chunk = c.recv(mlen)\n"
+        "                if not chunk:\n"
+        "                    break\n"
+        "                mlen -= len(chunk)\n"
+        "            if mtype == b'Q':\n"
+        "                c.sendall(b'C' + struct.pack('!I', 8) + b'SET\\0' + b'Z' + struct.pack('!I', 5) + b'I')\n"
+        "    c.close()\n"
+            "except Exception:\n"
+            "    pass\n"
+            "finally:\n"
+            "    s.close()\n", abs_addr, ready_file);
+        string py_file = tmp_dir + "/abs_srv.py";
+        {
+            File f();
+            f.open2(py_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(py);
+            f.close();
+        }
+        Queue done();
+        background sub () {
+            on_exit done.push(True);
+            system(sprintf("python3 %y >/dev/null 2>&1", py_file));
+        }();
+        on_exit done.get(FixtureTimeout);
+        date deadline = now_us() + 5s;
+        while (!is_file(ready_file) && now_us() < deadline) {
+            usleep(10ms);
+        }
+        assertTrue(is_file(ready_file), "abstract UNIX socket stand-in started");
+        Datasource ds({
+            "type": Driver,
+            "user": "testuser",
+            "db": "testdb",
+            "host": abs_dir,
+            "port": port,
+            "options": {"sslmode": "require", "connect-timeout": 5},
+        });
+        # Must NOT fail with 'TLS was required by option sslmode=require but the connection is not encrypted'
+        *string err;
+        try {
+            ds.open();
+            ds.close();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex.err + ": " + ex.desc;
+        }
+        assertNothing(err, sprintf("abstract UNIX socket accepted under sslmode=require (got %y)", err));
+    }
+
+    testLivePostgres() {
+        *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+        if (!connstr) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to run live PostgreSQL TLS tests");
+        }
+        hash<auto> cfg = parse_datasource(connstr);
+        # Ensure we connect over localhost TCP so libpq uses TLS (not UNIX domain socket)
+        if (!cfg.host || cfg.host =~ /^\//) {
+            cfg.host = "127.0.0.1";
+        }
+        if (!cfg.port) {
+            cfg.port = 5432;
+        }
+
+        # Check if the PostgreSQL server has TLS enabled
+        bool server_has_ssl = False;
+        {
+            Datasource probe(cfg);
+            probe.open();
+            on_exit probe.close();
+            # Default unchanged: sslmode and sslrootcert are unset
+            assertEq(NOTHING, probe.getOption("sslmode"), "default sslmode is NOTHING");
+            assertEq(NOTHING, probe.getOption("sslrootcert"), "default sslrootcert is NOTHING");
+            *hash<auto> row = probe.selectRow("SELECT setting FROM pg_settings WHERE name = 'ssl'");
+            server_has_ssl = (row.setting == "on");
+        }
+
+        if (!server_has_ssl) {
+            testSkip("host PostgreSQL server has ssl = off");
+        }
+
+        # 1. sslmode=require over localhost TCP -> pg_stat_ssl.ssl is True
+        hash<auto> req_cfg = cfg + {"options": (cfg.options ?? {}) + {"sslmode": "require"}};
+        {
+            Datasource ds(req_cfg);
+            ds.open();
+            on_exit ds.close();
+            assertEq("require", ds.getOption("sslmode"), "sslmode option reports require");
+            hash<auto> ssl_row = ds.selectRow("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+            assertTrue(ssl_row.ssl, "pg_stat_ssl confirms encrypted connection with sslmode=require");
+
+            # Refusing unknown sslmode at setOption() on open datasource leaves previous value intact
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), ("sslmode", "not-a-mode"));
+            assertEq("require", ds.getOption("sslmode"), "invalid setOption keeps previous sslmode");
+            assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), ("sslrootcert", ""));
+
+            # Refusing sslrootcert from PO_NO_FILESYSTEM and denied SandboxManager on an OPEN datasource immediately
+            {
+                Program p_nofs(PO_NO_FILESYSTEM);
+                p_nofs.loadModule(Driver);
+                p_nofs.parse("%modern\nnothing sub set_cert(Datasource d, string path) { d.setOption(\"sslrootcert\", path); }\n", "open-nofs");
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p_nofs.callFunction(), ("set_cert", ds, "/etc/ssl/certs/ca-certificates.crt"));
+                assertEq(NOTHING, ds.getOption("sslrootcert"), "denied sslrootcert was not stored");
+
+                SandboxManager sm_deny();
+                sm_deny.setFilesystemDefaultPolicy(False);
+                sm_deny.setNetworkDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+                sm_deny.setRawDatasourcePolicy(True);
+%endif
+                Program p_sb(PO_NO_CHILD_PO_RESTRICTIONS);
+                p_sb.loadModule(Driver);
+                p_sb.parse("%modern\nnothing sub set_cert(Datasource d, string path) { d.setOption(\"sslrootcert\", path); }\n", "open-sb");
+                p_sb.setSandboxManager(sm_deny);
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p_sb.callFunction(), ("set_cert", ds, "/etc/ssl/certs/ca-certificates.crt"));
+                assertEq(NOTHING, ds.getOption("sslrootcert"), "sandbox-denied sslrootcert was not stored");
+            }
+
+            # 2. Copy keeps sslmode and opens encrypted
+            Datasource ds_copy = ds.copy();
+            ds_copy.open();
+            on_exit ds_copy.close();
+            assertEq("require", ds_copy.getOption("sslmode"), "copy keeps sslmode");
+            hash<auto> copy_ssl = ds_copy.selectRow("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+            assertTrue(copy_ssl.ssl, "copied datasource connects with TLS");
+
+            # 3. Reconnect (reset) keeps sslmode and reconnects encrypted
+            ds.reset();
+            assertEq("require", ds.getOption("sslmode"), "reset keeps sslmode");
+            hash<auto> reset_ssl = ds.selectRow("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+            assertTrue(reset_ssl.ssl, "reconnected datasource connects with TLS");
+        }
+
+        # 4. DatasourcePool keeps sslmode and opens encrypted
+        {
+            DatasourcePool pool(req_cfg);
+            assertEq("require", pool.getOption("sslmode"), "DatasourcePool reports sslmode=require");
+            hash<auto> pool_ssl = pool.selectRow("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+            assertTrue(pool_ssl.ssl, "DatasourcePool connects with TLS");
+        }
+    }
+}

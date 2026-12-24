@@ -908,13 +908,12 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     // every option is registered with option flags, which is the driver's decision about the option: none of the
     // options can hold a credential or a connection string (no QDBI_OPT_SENSITIVE), so the Qore library can show
     // their values in the masked forms of a datasource, such as the safe URL of a db:// connection (qore#7070,
-    // module-pgsql#89), and none chooses the connection target (no QDBI_OPT_DESTINATION, as the driver declares
-    // DBI_CAP_DESTINATION_OPTIONS; qore#8346); the variant with option flags exists since DBI sensitive options
-    // (QORE_HAVE_DBI_SENSITIVE_OPTIONS, qore#7070), which a Qore library with DBI destination options (qore#8343) also
-    // has; an older library has only the variant without option flags
-    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+    // module-pgsql#89).  The TLS options (sslmode, sslrootcert) choose which server is accepted and are registered
+    // with QDBI_OPT_DESTINATION (qore#9897); none of the other options chooses the connection target (qore#8346).
+    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr,
+            int flags = 0) {
 #ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
-        methods.registerOption(name, desc, type, 0);
+        methods.registerOption(name, desc, type, flags);
 #else
         methods.registerOption(name, desc, type);
 #endif
@@ -940,6 +939,13 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     register_plain_option(PGSQL_OPT_CONNECT_TIMEOUT, "maximum time in seconds for each connection endpoint; a timed-out host is skipped and the remaining hosts are tried (libpq connect_timeout); 0 (the default) means no client-side limit", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_TCP_USER_TIMEOUT, "maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq tcp_user_timeout, TCP_USER_TIMEOUT socket option; default: 30000); bounds how long a query in flight blocks when the server's host disappears without closing the connection, which keepalives do not cover; 0 means use the operating system default; requires libpq 12 or later (the default is not applied with an older client library)", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_APPLICATION_NAME, "an application name reported to the server and shown in pg_stat_activity.application_name (libpq application_name); useful for identifying which client/pool owns each backend connection; unset by default (the libpq default applies)", stringTypeInfo);
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+    const int tls_opt_flags = QDBI_OPT_DESTINATION;
+#else
+    const int tls_opt_flags = 0;
+#endif
+    register_plain_option(PGSQL_OPT_SSLMODE, "TLS connection mode (libpq sslmode): 'disable', 'allow', 'prefer', 'require', 'verify-ca', or 'verify-full'; unset by default (libpq default / PGSSLMODE applies); when set, overrides PGSSLMODE and service-file settings", stringTypeInfo, tls_opt_flags);
+    register_plain_option(PGSQL_OPT_SSLROOTCERT, "path to a file of trusted CA certificates for verifying the server certificate (libpq sslrootcert, or 'system' with libpq 16+); unset by default; subject to the filesystem restrictions and sandbox policy of the code that sets the option", stringTypeInfo, tls_opt_flags);
 
     DBID_PGSQL = DBI.registerDriver("pgsql", methods, pgsql_caps);
 }

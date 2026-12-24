@@ -35,6 +35,8 @@
     - \c "connect-timeout": an integer option (default: \c 0) giving the maximum time in seconds for each connection endpoint (libpq \c connect_timeout); a timed-out host is skipped and the remaining hosts are tried with a fresh timeout. \c 0 means no client-side limit
     - \c "tcp-user-timeout": an integer option (default: \c 30000) giving the maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq \c tcp_user_timeout, the \c TCP_USER_TIMEOUT socket option); this bounds how long a query in flight blocks when the server's host disappears without closing the connection; \c 0 uses the operating-system default; see @ref pgsql_connection_options
     - \c "application-name": a string option (unset by default) giving an application name reported to the server and shown in \c pg_stat_activity.application_name (libpq \c application_name); useful for identifying which client or connection pool owns each backend
+    - \c "sslmode": a string option (unset by default, leaving libpq's default or \c PGSSLMODE in effect) setting libpq's \c sslmode for TCP connections: \c "disable", \c "allow", \c "prefer", \c "require", \c "verify-ca", or \c "verify-full".  Unknown values raise \c DBI:PGSQL-OPTION-ERROR.  When set, the option overrides \c PGSSLMODE, \c PGSERVICE, and any embedded connection-string parameter; \c "prefer" and \c "allow" provide no protection against a server without TLS (credentials may be sent unencrypted); \c "require", \c "verify-ca", and \c "verify-full" require an encrypted TCP connection and fail if the server does not offer TLS (without sending credentials); \c "verify-full" additionally verifies the server's certificate against the trusted CA certificates and matches its host name against the configured host name (including on sandboxed pinned-address connections).  Note that libpq does not use TLS on Unix-domain socket connections, which are accepted under every \c "sslmode", and \c getOption("sslmode") on an open datasource returns the configured option value rather than the negotiated state of the open connection.  See @ref pgsql_connection_options
+    - \c "sslrootcert": a string option (unset by default) naming a file of trusted CA certificates used by libpq (\c sslrootcert) to verify the server certificate (or \c "system" with libpq 16 or later to use the operating system's trust store, which libpq requires with \c "verify-full").  Setting \c "sslrootcert" alone does not require TLS: pair it with \c "verify-ca" or \c "verify-full" (or \c "require").  An empty path or a file path that cannot be read raises \c DBI:PGSQL-OPTION-ERROR before connecting.  Because a file path names a file, it is checked against the filesystem restrictions (\c PO_NO_FILESYSTEM) and sandbox filesystem policy of the code that sets the option; a restricted or denied caller raises \c FILESYSTEM-ACCESS-DENIED.  See @ref pgsql_connection_options
 
     Options can be set in the \c Datasource or \c DatasourcePool constructors as in the following examples:
     @code{.py}
@@ -42,6 +44,7 @@
     DatasourcePool dsp("pgsql:user/pass@db%host.internal:5432{optimal-numbers}");
     DatasourcePool dsp2("pgsql:user/pass@db%host.internal:5432{keepalives-idle=30,connect-timeout=20}");
     DatasourcePool dsp3("pgsql:user/pass@db%host.internal:5432{tcp-user-timeout=15000}");
+    DatasourcePool dsp4("pgsql:user/pass@db%host.internal:5432{sslmode=verify-full,sslrootcert=/etc/ssl/certs/ca.pem}");
     @endcode
 
     Options are stored separately for each connection.
@@ -64,7 +67,7 @@
 
     @section pgsql_connection_options Connection Options
 
-    The connection options (\c "keepalives", \c "keepalives-idle", \c "keepalives-interval", \c "keepalives-count", \c "connect-timeout", \c "tcp-user-timeout", and \c "application-name") are applied to the underlying \c libpq connection when it is established, so changing them on an already-open \c Datasource or \c DatasourcePool takes effect on the next connection.
+    The connection options (\c "keepalives", \c "keepalives-idle", \c "keepalives-interval", \c "keepalives-count", \c "connect-timeout", \c "tcp-user-timeout", \c "application-name", \c "sslmode", and \c "sslrootcert") are applied to the underlying \c libpq connection when it is established, so changing them on an already-open \c Datasource or \c DatasourcePool takes effect on the next connection.
 
     @par Multiple connection hosts
     A comma-separated host list provides connection failover, for example:
