@@ -67,7 +67,7 @@ try {
     }
     printf("CONNECT_RESULT %s\n", make_json(result));
 } catch (hash<ExceptionInfo> ex) {
-    printf("CONNECT_RESULT %s\n", make_json({"err": ex.err, "desc": ex.desc}));
+    printf("CONNECT_RESULT %s\n", make_json({"err": ex.err, "desc": ex.desc, "state": ex.arg.alterr}));
 }
 %endif
 '''
@@ -76,8 +76,9 @@ try {
 class Listener:
     """Accept silently, or send a PostgreSQL authentication rejection."""
 
-    def __init__(self, reject=False, host='127.0.0.1', port=0):
+    def __init__(self, reject=False, host='127.0.0.1', port=0, state='28P01'):
         self.reject = reject
+        self.state = state
         self.host = host
         self.socket = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET)
         try:
@@ -131,7 +132,9 @@ class Listener:
                             conn.sendall(b'N')
                         else:
                             break
-                    fields = b'SFATAL\0VFATAL\0C28P01\0Mfixture authentication refused\0\0'
+                    code = b'C' + self.state.encode('ascii') + b'\0' if self.state else b''
+                    fields = (b'SFATAL\0VFATAL\0' + code + b'Mfixture authentication refused\0'
+                              b'D53300: arbitrary detail\0Ffixture.c\0L123\0Rreject_login\0\0')
                     conn.sendall(b'E' + struct.pack('!I', len(fields) + 4) + fields)
                     conn.close()
         except Exception as exc:
@@ -349,6 +352,18 @@ class ConnectFailoverTest(unittest.TestCase):
     def assertRejected(self, result):
         self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), without_desc(result))
         self.assertTrue('fixture authentication refused' in result.get('desc', ''), 'fixture authentication refused')
+
+    def test_login_sqlstate(self):
+        # Simulate shutdown, crash recovery and startup too, without disturbing a real server.
+        # All SQLSTATEs have the same diagnostic so its wording cannot determine the result.
+        for state in ('53300', '57P01', '57P02', '57P03', '55000', '28P01', '28000', '3D000', '42501', ''):
+            with self.subTest(state=state), Listener(reject=True, state=state) as server:
+                result = self.connect([server.port])
+                self.assertRejected(result)
+                self.assertEqual(state, result.get('state'))
+                self.assertTrue(result['desc'].endswith('FATAL:  fixture authentication refused\n'
+                                                        'DETAIL:  53300: arbitrary detail'),
+                                'the original login diagnostic must be preserved')
 
     def test_timeout_then_reachable_host(self):
         with Listener() as silent, Listener(reject=True) as target:

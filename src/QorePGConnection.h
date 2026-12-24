@@ -1030,15 +1030,21 @@ public:
         return res ? PQresultErrorMessage(res) : PQerrorMessage(pc);
     }
 
-    DLLLOCAL int doError(PGresult *res, ExceptionSink *xsink) {
+    DLLLOCAL std::string getLoginMessage(std::string& state) const;
+
+    DLLLOCAL int doError(PGresult *res, ExceptionSink *xsink, bool login = false) {
         // libpq and server messages can name the connection's values (ex: the role or the database of a failed
         // connection), which are masked; the rest of the message is kept
-        std::string err = getRedactedErrorMessage(res);
+        std::string state;
+        std::string err = login ? getLoginMessage(state) : getRedactedErrorMessage(res);
         size_t start = (!err.compare(0, 8, "ERROR:  ") || !err.compare(0, 8, "FATAL:  ")) ? 8 : 0;
         QoreStringNode* desc = new QoreStringNode(err.c_str() + start);
         desc->chomp();
 
-        const QoreHashNode* arg = getExceptionArg(res, xsink);
+        QoreHashNode* arg = getExceptionArg(res, xsink);
+        if (!state.empty()) {
+            arg->setKeyValue("alterr", new QoreStringNode(state.c_str()), xsink);
+        }
 
         xsink->raiseExceptionArg("DBI:PGSQL:ERROR", arg, desc);
         checkStandbyReadOnly(res, xsink);
