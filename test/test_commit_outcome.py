@@ -37,7 +37,17 @@ admin.exec("create table " + table + " (id int not null unique deferrable initia
 admin.commit();
 on_exit {
     admin.rollback();
+    if (test.writer) {
+        admin.execRaw("drop function if exists " + table + "_write()");
+        admin.execRaw("drop table if exists " + table + "_out");
+    }
     admin.exec("drop table " + table);
+    admin.commit();
+}
+
+if (test.writer) {
+    admin.execRaw("create function " + table + "_write() returns integer language sql as 'insert into "
+        + table + " select coalesce(max(id), 0) + 1 from " + table + " returning id'");
     admin.commit();
 }
 
@@ -98,6 +108,8 @@ list<auto> sub run(hash<auto> test, AbstractDatasource ds, string insert, int ke
                     break;
                 }
                 case "arm": ds.selectRow("select 'arm:" + test.late_mode + "' as a"); break;
+                case "function": ds.selectRow("select " + table + "_write() as id"); break;
+                case "select into": ds.selectRow("select " + table + "_write() as id into " + table + "_out"); break;
                 case "select": ds.selectRow("select count(*) as a from " + table); break;
                 case "insert with select": ds.selectRow("with x as (insert into " + table
                     + " values (2) returning id) select id from x"); break;
@@ -551,6 +563,21 @@ class CommitOutcomeTest(unittest.TestCase):
         self.assertIsNone(result['errors'][1])
         self.assertIn('outcome is unknown', result['errors'][0]['desc'])
         self.assertEqual([1], result['rows'])
+
+    def test_query_with_side_effects(self):
+        # A plain query is retried outside a transaction. The function can write twice, or the retry
+        # can fail because the first SELECT INTO already made the table. Use a transaction for both.
+        result = self.probe(mode='answer', idle=True, writer=True, actions=['function'])
+        self.assertEqual({'errors': [None], 'rows': [1, 2]}, result)
+        result = self.probe(mode='answer', idle=True, writer=True, actions=['select into'])
+        self.assertNotCommitted(result['errors'][0], 'DBI:PGSQL:ERROR')
+        self.assertEqual([1], result['rows'])
+        for action in ('function', 'select into'):
+            with self.subTest(action=action):
+                result = self.probe(mode='answer', writer=True, actions=[action, 'rollback'])
+                self.assertNotCommitted(result['errors'][0])
+                self.assertIsNone(result['errors'][1])
+                self.assertEqual([], result['rows'])
 
     def test_plain_query_in_autocommit_mode(self):
         # it can write through a function
