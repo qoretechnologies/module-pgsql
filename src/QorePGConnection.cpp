@@ -3799,6 +3799,7 @@ PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* t
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
     PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink);
+    rememberStatus();
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
         // caller ends the transaction (a statement that resets the connection decides its own outcome, see
@@ -4971,6 +4972,7 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
 }
 
 void QorePGConnection::resetConnection() {
+    last_status = PQTRANS_UNKNOWN;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     if (limit_wait) {
         // PQreset() waits for the server without a limit
@@ -4991,10 +4993,12 @@ void QorePGConnection::resetConnection() {
             }
             st = PQresetPoll(pc);
         }
+        rememberStatus();
         return;
     }
 #endif
     PQreset(pc);
+    rememberStatus();
 }
 
 int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
@@ -5455,7 +5459,7 @@ private:
 // has been flushed the result can be drained after a cancellation, just as for a query.
 class PgsqlCopyIo {
 public:
-    PgsqlCopyIo(const QorePGConnection& conn_owner, PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
+    PgsqlCopyIo(QorePGConnection& conn_owner, PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
         : owner(conn_owner), pc(conn)
 #ifdef _QORE_HAS_CANCELLABLE_POLL
         , timeout(timeout_ms), deadline(timeout ? q_clock_getmicros_monotonic() / 1000 + timeout : -1),
@@ -5524,6 +5528,7 @@ public:
 #endif
             PGresult* result = PQgetResult(pc);
             if (!result) {
+                owner.rememberStatus();
                 return first.release();
             }
 #ifdef _QORE_HAS_CANCELLABLE_POLL
@@ -5568,7 +5573,7 @@ public:
 
 private:
     //! the connection, which masks its values in libpq messages
-    const QorePGConnection& owner;
+    QorePGConnection& owner;
     PGconn*& pc;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     int timeout;

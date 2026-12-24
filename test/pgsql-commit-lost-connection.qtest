@@ -70,6 +70,7 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         addTestCase("COMMIT PREPARED leaves a lost local transaction alone", \preparedTest());
         addTestCase("lost commit of an already failed transaction", \abortedTest());
         addTestCase("execRaw rejects unrepresentable SQL before sending it", \encodingTest());
+        addTestCase("reconnect after an autocommit SQLStatement", \autoStatementTest());
         set_return_value(main());
     }
 
@@ -113,6 +114,23 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         auto res = killer.selectRow("select pg_terminate_backend(%v, 5000) as t", pid);
         killer.commit();
         assertTrue(res.t, "pg_terminate_backend terminated the backend");
+    }
+
+    autoStatementTest() {
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.setAutoCommit(True);
+        SQLStatement stmt(ds);
+        on_exit stmt.rollback();
+        stmt.prepare("select pg_backend_pid() as pid");
+        stmt.exec();
+        assertTrue(stmt.next());
+        int pid = stmt.fetchRow().pid;
+        stmt.close();
+        assertFalse(ds.inTransaction());
+        terminateBackend(pid);
+        assertNeq(pid, ds.selectRow("select pg_backend_pid() as pid").pid);
+        assertEq(2, ds.selectRow("select 2 as n").n);
     }
 
     preparedTest() {

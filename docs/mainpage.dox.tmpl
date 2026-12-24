@@ -208,6 +208,11 @@ ds.commit();
     Datasource::commit() or Datasource::rollback() outside a transaction, the driver rolls back the unknown transaction
     and raises \c DBI:PGSQL:TRANSACTION-ERROR (since version 3.7).
 
+    In autocommit mode an @ref Qore::SQL::SQLStatement "SQLStatement" can hold the connection without a
+    transaction. Since version 3.12 the driver uses the last transaction state reported by the server in this
+    mode. After a lost connection it can reconnect for the next statement unless SQL started a transaction.
+    A refused \c COMMIT \c PREPARED does not end a lost local transaction. End it with a rollback.
+
     @subsection pgsql_commit_outcome Commits with an Unknown Outcome
 
     When the connection is lost after \c COMMIT was sent and before its answer arrives, neither the driver nor the
