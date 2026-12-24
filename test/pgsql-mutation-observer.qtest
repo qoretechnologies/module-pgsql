@@ -60,7 +60,7 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
         addTestCase("COPY stream abort", \copyStreamAbortTest());
         addTestCase("COPY stream rejection", \copyStreamRejectionTest());
         addTestCase("COPY stream unmonitored", \copyStreamUnmonitoredTest());
-        addTestCase("observer closes the datasource", \observerCloseTest());
+        addTestCase("observer attempts to close the datasource", \observerCloseTest());
 
         set_return_value(main());
     }
@@ -233,9 +233,8 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
         db.commit();
     }
 
-    #! an observer can close the datasource at the end of a failed native bulk load, which deletes the connection
-    /** a use of the deleted connection is reported only by a memory checker such as valgrind
-    */
+    #! Only the caller may release the failed transaction on Qore with the observer guard
+    /** Older Qore allows close() here. The driver must survive deletion of the connection in that case. */
     observerCloseTest() {
         Datasource db = getDs();
         on_exit {
@@ -243,10 +242,26 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
             dropTable(db);
         }
 
+        # The guard was added during Qore 3.0 development. Probe the guard independently of close()
+        # by setting the current autocommit value, which leaves the transaction unchanged on older Qore.
+        bool autocommit = db.getAutoCommit();
+        *string probe_error;
+        *string close_error;
+        bool attempted = False;
         db.setMutationObserver(*hash<SqlMutationDecisionInfo> sub (hash<SqlMutationEventInfo> ev) {
             events += ev;
             if (ev.event == SQL_MUTATION_EVENT_STREAM_END) {
-                db.close();
+                try {
+                    db.setAutoCommit(autocommit);
+                } catch (hash<ExceptionInfo> ex) {
+                    probe_error = ex.err;
+                }
+                try {
+                    db.close();
+                } catch (hash<ExceptionInfo> ex) {
+                    close_error = ex.err;
+                }
+                attempted = True;
             }
             return NOTHING;
         }, SQL_MUTATION_MASK_ALL);
@@ -259,8 +274,17 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
         }
         assertEq(1, (map $1, events, $1.event == SQL_MUTATION_EVENT_STREAM_END).size());
 
-        # the datasource can be used again
         db.clearMutationObserver();
+        assertTrue(attempted);
+        if (probe_error) {
+            assertEq("SQL-MUTATION-OBSERVER-ERROR", probe_error);
+            assertEq("SQL-MUTATION-OBSERVER-ERROR", close_error);
+            # The refused close left the failed COPY transaction for the caller to end.
+            db.rollback();
+        } else {
+            assertEq(NOTHING, close_error);
+        }
+        # The datasource can be used again in either case.
         assertEq(0, db.selectRow(sprintf("select count(1) as c from %s", TableName)).c);
         db.commit();
     }

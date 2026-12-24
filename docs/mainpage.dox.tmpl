@@ -132,6 +132,9 @@ if (exists event) {
 
     @section pgsql_connection_values Connection Values in Error Messages
 
+    When PostgreSQL refuses a new connection, the driver reads the SQLSTATE from the verbose startup diagnostic
+    of libpq and returns it in \c alterr. A client error without a server code leaves \c alterr empty.
+
     The driver's exceptions do not show the connection's user name, password, database or host.  The driver's own
     descriptions do not name them, and they are masked as \c **** in the messages of libpq and of the server (in the
     exception description and in the \c alterr_diag key of its argument), which can name them: for example

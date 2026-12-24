@@ -344,6 +344,9 @@ static PGconn* pgsql_connect_cancellable(const char* conninfo, int connect_timeo
         return nullptr;
     }
     PGconn* pc = holder.get();
+    // There is no PGresult for a startup failure. Ask libpq for the SQLSTATE alongside the
+    // diagnostic while connecting, then restore its default for queries.
+    PQsetErrorVerbosity(pc, PQERRORS_VERBOSE);
     if (PQstatus(pc) == CONNECTION_BAD) {
         return holder.release();
     }
@@ -384,6 +387,7 @@ static PGconn* pgsql_connect_cancellable(const char* conninfo, int connect_timeo
                 if (next) {
                     holder = std::move(next);
                     pc = holder.get();
+                    PQsetErrorVerbosity(pc, PQERRORS_VERBOSE);
                     if (PQstatus(pc) == CONNECTION_BAD) {
                         return holder.release();
                     }
@@ -419,6 +423,7 @@ static PGconn* pgsql_connect_cancellable(const char* conninfo, int connect_timeo
         }
         st = PQconnectPoll(pc);
     }
+    PQsetErrorVerbosity(pc, PQERRORS_DEFAULT);
     return holder.release();
 }
 #else
@@ -4658,7 +4663,7 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     // Check if connection was interrupted or failed
     if (!pc || PQstatus(pc) != CONNECTION_OK) {
         if (!*xsink) {
-            doError(nullptr, xsink);
+            doError(nullptr, xsink, true);
         }
         return;
     }
@@ -6205,6 +6210,44 @@ int QorePGConnection::checkStandbyReadOnly(const PGresult* res, ExceptionSink* x
     }
     // the next statement finds the connection lost and reconnects then
     return 0;
+}
+
+// There is no public SQLSTATE accessor for PGconn. In verbose mode libpq
+// inserts "XXXXX: " after the severity and appends the server location.
+// Extract the code before masking (a connection value can overlap it), and
+// present the same masked diagnostic as in default mode.
+std::string QorePGConnection::getLoginMessage(std::string& state) const {
+    std::string message = PQerrorMessage(pc);
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+    // An SSL retry can produce more than one diagnostic for the same login.
+    size_t pos = 0;
+    while (pos < message.size()) {
+        size_t end = message.find('\n', pos);
+        if (end == std::string::npos) {
+            end = message.size();
+        }
+        size_t sep = message.find(":  ", pos);
+        if (sep < end) {
+            size_t code = sep + 3;
+            // Only the primary line has a severity. Later attempts start with
+            // libpq's endpoint prefix followed by ": " and the severity.
+            // A DETAIL or HINT can itself start with an apparent code.
+            bool primary = !pos || message.find(": ", pos) < sep;
+            if (primary && code + 7 <= end && !message.compare(code + 5, 2, ": ")
+                    && message.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", code) == code + 5) {
+                state.assign(message, code, 5);
+                message.erase(code, 7);
+                end -= 7;
+            } else if (!message.compare(pos, 11, "LOCATION:  ")) {
+                message.erase(pos, end - pos + 1);
+                continue;
+            }
+        }
+        pos = end + 1;
+    }
+#endif
+    redact(message);
+    return message;
 }
 
 QoreHashNode* QorePGConnection::getExceptionArg(const PGresult *res, ExceptionSink *xsink) const {
