@@ -4011,10 +4011,14 @@ static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
     if (!p || !*p) {
         return QpgTxControl::None;
     }
-    if (qpg_kw_match(p, "commit") || qpg_kw_match(p, "end")) {
+    const char* next = nullptr;
+    if (qpg_kw_match(p, "commit", &next)) {
+        next = qpg_skip_ws_and_comments(next);
+        return next && qpg_kw_match(next, "prepared") ? QpgTxControl::CommitPrepared : QpgTxControl::Commit;
+    }
+    if (qpg_kw_match(p, "end")) {
         return QpgTxControl::Commit;
     }
-    const char* next = nullptr;
     if (qpg_kw_match(p, "rollback", &next) || qpg_kw_match(p, "abort", &next)) {
         // ROLLBACK [WORK | TRANSACTION] ends the transaction; ROLLBACK TO SAVEPOINT and ROLLBACK PREPARED do not
         next = qpg_skip_ws_and_comments(next);
@@ -4088,7 +4092,11 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     const bool ends_tx = tx_ctrl == QpgTxControl::Commit || tx_ctrl == QpgTxControl::Prepare;
     // any other statement commits as well when the server has no transaction open
     const bool can_commit = tx_ctrl == QpgTxControl::None && !qpg_commits_nothing(sql, conn->autoCommit());
-    bool commits = ends_tx || (can_commit && conn->statementCommits());
+    // A prepared transaction is independent of this session. A failed local transaction
+    // cannot commit, even if its final ROLLBACK response is lost.
+    const bool may_finish = (ends_tx && !conn->serverTransactionFailed())
+        || (tx_ctrl == QpgTxControl::CommitPrepared && !server_tx);
+    bool commits = may_finish || (can_commit && conn->statementCommits());
 
     res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
     // true until the server's answer is known; also for a wait that a timeout or a cancellation has ended, and for an
@@ -4133,7 +4141,7 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
             bool in_trans = conn->wasInTransaction(server_tx);
             bool no_retry = in_trans || tx_ctrl != QpgTxControl::None;
             if (no_retry) {
-                if (ends_tx && conn->commandSent()) {
+                if (may_finish && conn->commandSent()) {
                     conn->doLostCommitError(tx_ctrl == QpgTxControl::Prepare, res, xsink);
                 } else {
                     conn->doLostConnectionError(true, res, xsink);
@@ -6163,6 +6171,10 @@ QoreValue QorePGConnection::execRaw(const QoreString* qstr, ExceptionSink *xsink
     // convert string to required character encoding or copy
     std::unique_ptr<QoreString> ccstr(qstr->convertEncoding(ds->getQoreEncoding(), xsink));
 
+    if (!ccstr) {
+        markIfPartlyCommitted(xsink);
+        return QoreValue();
+    }
     if (res.exec(ccstr->c_str(), xsink))
         return QoreValue();
 

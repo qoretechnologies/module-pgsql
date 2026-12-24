@@ -1117,6 +1117,11 @@ public:
         return server_tx || ds->activeTransaction() || ds->isInTransaction();
     }
 
+    //! A COMMIT in a failed transaction can only roll it back. Read before sending the command.
+    DLLLOCAL bool serverTransactionFailed() const {
+        return pc && PQtransactionStatus(pc) == PQTRANS_INERROR;
+    }
+
     //! returns true if the server had a transaction open (also a failed one) when the last statement ended
     /** libpq keeps the status from the server's last ReadyForQuery, so this must be read before a statement is sent:
         after the connection is lost, PQtransactionStatus() returns PQTRANS_UNKNOWN
@@ -1334,6 +1339,8 @@ public:
 enum class QpgTxControl : unsigned char {
     None = 0,
     Commit,
+    //! COMMIT PREPARED acts on another transaction, never on this session's local transaction
+    CommitPrepared,
     //! a ROLLBACK that ends the whole transaction (not ROLLBACK TO SAVEPOINT or ROLLBACK PREPARED)
     Rollback,
     //! PREPARE TRANSACTION

@@ -67,6 +67,9 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             \nativeFindsLossTest());
         addTestCase("DatasourcePool: a COPY that finds the loss records it",
             \poolNativeFindsLossTest());
+        addTestCase("COMMIT PREPARED leaves a lost local transaction alone", \preparedTest());
+        addTestCase("lost commit of an already failed transaction", \abortedTest());
+        addTestCase("execRaw rejects unrepresentable SQL before sending it", \encodingTest());
         set_return_value(main());
     }
 
@@ -110,6 +113,48 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         auto res = killer.selectRow("select pg_terminate_backend(%v, 5000) as t", pid);
         killer.commit();
         assertTrue(res.t, "pg_terminate_backend terminated the backend");
+    }
+
+    preparedTest() {
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.beginTransaction();
+        terminateBackend(ds.selectRow("select pg_backend_pid() as pid").pid);
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.selectRow(), ("select 1",));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.execRaw(), ("/* a */ commit /* b */ prepared '"
+            + schema_name + "'",));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.selectRow(), ("select 1",));
+        ds.rollback();
+        assertEq(1, ds.selectRow("select 1 as n").n);
+    }
+
+    abortedTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 7);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        assertThrows("DBI:PGSQL:ERROR", \ds.execRaw(), ("select 1/0",));
+        terminateBackend(pid);
+        *hash<ExceptionInfo> err;
+        try {
+            ds.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex;
+        }
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", err.err);
+        assertFalse(exists err.arg.commit_outcome_unknown);
+        assertFalse(err.desc.contains("unknown"));
+        assertEq((), readIds());
+    }
+
+    encodingTest() {
+        Datasource ds(ds_opts + {"charset": "latin1"});
+        on_exit ds.close();
+        assertEq("LATIN1", ds.selectRow("select current_setting('client_encoding') as enc").enc);
+        assertThrows("ENCODING-CONVERSION-ERROR", \ds.execRaw(), ("select '€'",));
+        assertEq(1, ds.selectRow("select 1 as n").n);
+        ds.rollback();
     }
 
     datasourceKilledBeforeCommitTest() {
