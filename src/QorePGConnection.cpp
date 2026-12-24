@@ -1816,6 +1816,7 @@ QorePgsqlStatement::~QorePgsqlStatement() {
 }
 
 void QorePgsqlStatement::reset() {
+    result_committed = false;
     if (res) {
         PQclear(res);
         res = 0;
@@ -4049,6 +4050,7 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
     if (tx_ctrl == QpgTxControl::None) {
         tx_ctrl = qpg_classify_tx_control_sql(sql);
     }
+    result_committed = false;
     bool outcome_unknown = false;
     int rc = execCommand(sql, xsink, tx_ctrl, outcome_unknown);
     if (rc && outcome_unknown) {
@@ -4120,6 +4122,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
         } else if (commits && tx_ctrl != QpgTxControl::Prepare) {
             recordCommitted();
         }
+        // The answer is known. A plain query needs no warning for a local error reading its result,
+        // even in autocommit mode where a lost answer is treated conservatively.
+        result_committed = outcome_unknown = commits && !qpg_commits_nothing(sql, false);
         // a transaction that set the declared zone may have just ended
         if (conn->checkSessionTimeZone(xsink)) {
             return -1;
@@ -4207,6 +4212,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     if (!result && commits) {
         // executed again on a new session
         recordCommitted();
+    }
+    if (!result) {
+        result_committed = outcome_unknown = commits && !qpg_commits_nothing(sql, false);
     }
     // a failed statement can also end a transaction that set the declared zone (ex: a failed commit)
     if (PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
@@ -5104,6 +5112,7 @@ QoreListNode* QorePGConnection::selectRows(const QoreString* qstr, const QoreLis
     if (res.exec(qstr, args, xsink))
         return NULL;
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     return res.getOutputList(xsink);
 }
 
@@ -5115,6 +5124,7 @@ QoreValue QorePGConnection::selectRowsTyped(const QoreString* qstr, const QoreLi
         return QoreValue();
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     ReferenceHolder<QoreListNode> rows(res.getOutputList(xsink), xsink);
     if (*xsink || !rows) {
         return QoreValue();
@@ -5136,6 +5146,7 @@ QoreHashNode* QorePGConnection::selectRow(const QoreString* qstr, const QoreList
     if (res.exec(qstr, args, xsink))
         return NULL;
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     return res.getSingleRow(xsink);
 }
 
@@ -5145,6 +5156,7 @@ QoreValue QorePGConnection::select(const QoreString* qstr, const QoreListNode* a
     if (res.exec(qstr, args, xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink, true);
 
@@ -5159,6 +5171,7 @@ QoreValue QorePGConnection::selectTyped(const QoreString* qstr, const QoreListNo
         return QoreValue();
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (!res.hasResultData()) {
         return res.rowsAffected();
     }
@@ -5187,6 +5200,7 @@ QoreColumnarResult* QorePGConnection::selectColumnar(const QoreString* qstr, con
         return nullptr;
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (!res.hasResultData()) {
         xsink->raiseException("COLUMNAR-RESULT-ERROR",
             "Datasource::selectColumnar() requires an SQL statement returning result columns");
@@ -6165,6 +6179,7 @@ QoreValue QorePGConnection::exec(const QoreString* qstr, const QoreListNode* arg
     if (res.exec(qstr, args, xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink);
 
@@ -6183,6 +6198,7 @@ QoreValue QorePGConnection::execRaw(const QoreString* qstr, ExceptionSink *xsink
     if (res.exec(ccstr->c_str(), xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink);
 

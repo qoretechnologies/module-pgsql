@@ -71,6 +71,8 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         addTestCase("lost commit of an already failed transaction", \abortedTest());
         addTestCase("execRaw rejects unrepresentable SQL before sending it", \encodingTest());
         addTestCase("reconnect after an autocommit SQLStatement", \autoStatementTest());
+        addTestCase("a local row count error after an implicit commit", \resultTest());
+        addTestCase("a conversion error fetching a committed result", \conversionTest());
         set_return_value(main());
     }
 
@@ -131,6 +133,67 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         terminateBackend(pid);
         assertNeq(pid, ds.selectRow("select pg_backend_pid() as pid").pid);
         assertEq(2, ds.selectRow("select 2 as n").n);
+    }
+
+    resultTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        string sql = sprintf("insert into %s values (1), (2) returning id", table_name);
+        foreach bool ac in ((False, True)) {
+            ds.setAutoCommit(ac);
+            foreach bool write in ((False, True)) {
+                *hash<ExceptionInfo> err;
+                try {
+                    ds.selectRow(write ? sql : "select 1 union all select 2");
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex;
+                }
+                assertEq("DBI-SELECT-ROW-ERROR", err.err);
+                assertTrue(err.desc.contains("2 rows"));
+                assertEq(write, exists err.arg.commit_outcome_unknown);
+                if (write) {
+                    assertTrue(err.arg.commit_outcome_unknown);
+                    assertEq((1, 2), readIds());
+                    truncateTable();
+                }
+            }
+        }
+        ds.setAutoCommit(False);
+        ds.beginTransaction();
+        on_exit ds.rollback();
+        try {
+            ds.selectRow(sql);
+            fail("expected a row count error");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI-SELECT-ROW-ERROR", ex.err);
+            assertFalse(exists ex.arg.commit_outcome_unknown);
+        }
+        assertEq((), readIds());
+    }
+
+    conversionTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.setAutoCommit(True);
+        string typ = schema_name + ".test_enum";
+        ds.execRaw(sprintf("create type %s as enum ('val')", typ));
+        string sql = sprintf("insert into %s values (3) returning 'val'::%s", table_name, typ);
+        SQLStatement stmt(ds);
+        on_exit stmt.rollback();
+        stmt.prepare(sql);
+        stmt.exec();
+        assertTrue(stmt.next());
+        *hash<ExceptionInfo> err;
+        try {
+            stmt.fetchRow();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex;
+        }
+        assertEq("DBI:PGSQL:TYPE-ERROR", err.err);
+        assertTrue(err.arg.commit_outcome_unknown);
+        assertEq((3,), readIds());
     }
 
     preparedTest() {

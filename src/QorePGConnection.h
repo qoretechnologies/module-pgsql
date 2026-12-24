@@ -1368,6 +1368,8 @@ protected:
     bool money_frac_digits_read = false;
     //! true if a select method of the datasource executes the statement, see recordCommitted()
     bool select_method = false;
+    //! A result can outlive the call that committed its statement, including across SQLStatement fetches.
+    bool result_committed = false;
 
     DLLLOCAL QoreValue getValue(int row, int col, ExceptionSink *xsink);
     // returns 0 for OK, -1 for error
@@ -1400,6 +1402,23 @@ protected:
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
+    //! Keep the original result error and warn the caller that repeating the statement can repeat its writes.
+    class ResultGuard {
+        ExceptionSink* xsink;
+        bool committed;
+
+    public:
+        DLLLOCAL ResultGuard(const QorePgsqlStatement& stmt, ExceptionSink* xsink)
+                : xsink(xsink), committed(stmt.result_committed || stmt.conn->partlyCommitted()) {
+        }
+
+        DLLLOCAL ~ResultGuard() {
+            if (committed && *xsink) {
+                QorePGConnection::markCommitOutcomeUnknown(xsink);
+            }
+        }
+    };
+
     //! the statement is executed by a select method of the datasource, which starts no transaction
     DLLLOCAL void setSelectMethod() {
         select_method = true;

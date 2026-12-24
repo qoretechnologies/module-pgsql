@@ -755,6 +755,7 @@ static QoreHashNode* pgsql_stmt_get_output(SQLStatement* stmt, ExceptionSink* xs
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->getOutputHash(xsink);
 }
 
@@ -763,6 +764,7 @@ static QoreHashNode* pgsql_stmt_get_output_rows(SQLStatement* stmt, ExceptionSin
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->getOutputHash(xsink);
 }
 
@@ -771,6 +773,7 @@ static QoreHashNode* pgsql_stmt_fetch_row(SQLStatement* stmt, ExceptionSink* xsi
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->fetchRow(xsink);
 }
 
@@ -779,6 +782,7 @@ static QoreListNode* pgsql_stmt_fetch_rows(SQLStatement* stmt, int rows, Excepti
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->fetchRows(rows, xsink);
 }
 
@@ -787,6 +791,7 @@ static QoreHashNode* pgsql_stmt_fetch_columns(SQLStatement* stmt, int rows, Exce
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->fetchColumns(rows, xsink);
 }
 
@@ -796,6 +801,7 @@ static QoreColumnarResult* pgsql_stmt_fetch_columnar(SQLStatement* stmt, int row
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->fetchColumnar(rows, xsink);
 }
 #endif
@@ -805,6 +811,7 @@ static QoreHashNode* pgsql_stmt_describe(SQLStatement* stmt, ExceptionSink* xsin
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
+   QorePgsqlStatement::ResultGuard guard(*bg, xsink);
    return bg->describe(xsink);
 }
 
