@@ -4676,7 +4676,7 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
     }
 
     // libpq must find nothing to complete from the process
-    if (!host_values && qore_pgsql_defaults::close_conninfo(conninfo, xsink)) {
+    if (!host_values && qore_pgsql_defaults::close_conninfo(conninfo, secrets, xsink)) {
         return;
     }
 

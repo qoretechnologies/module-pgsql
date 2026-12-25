@@ -26,17 +26,32 @@
 #include <qore/Qore.h>
 #include <qore/QoreSandboxManager.h>
 
+#include "PgsqlRedact.h"
+
 #include <libpq-fe.h>
 
+#include <strings.h>
+#ifndef _WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 //! Connections that take no value from the process
 /** libpq completes a connection string with values of the process that it runs in: environment variables, the user's
     password file, service file, client certificate and key, and Kerberos ticket, and the name of the system user.
     Those belong to the host.  A connection that sandboxed code, or code that may not read external information or files,
     has configured gets every option that libpq would complete explicitly instead.
+
+    What the process demands of a connection keeps holding for these connections too: a value of the process that can
+    only make a connection stricter is used, see ProcessRequirements.
 
     The code that configured the connection decides, not the code that opens it, so all connections of a pool and
     every reconnect are made in the same way.
@@ -108,6 +123,227 @@ static inline int check_values(const Datasource* ds, ExceptionSink* xsink) {
     return 0;
 }
 
+//! What the process demands of every connection
+/** The environment of the process can demand TLS, the verification of the server's certificate, a minimum TLS version,
+    channel binding, or certain login methods.  Such a value holds for every connection, as without it a login would be
+    sent where the process does not allow it.  Only a value that is stricter than the compiled-in one is used, and one
+    that cannot be read is never ignored: the connection is refused.  None of these values is a login of the process; an
+    error does not give any value.
+*/
+class ProcessRequirements {
+public:
+    //! Reads the environment
+    /** @param options the options of the libpq that is loaded; a variable that it does not know has no effect
+
+        @return 0 for OK, -1 if an exception was raised
+    */
+    int init(const PQconninfoOption* options, ExceptionSink* xsink) {
+        const char* root = get("PGSSLROOTCERT");
+        // the certificates of the system instead of a file; libpq raises the default mode with it
+        bool system = root && PQlibVersion() >= 160000 && !strcmp(root, "system");
+        size_t mode = SslModePrefer;
+        for (const PQconninfoOption* p = options; p->keyword; ++p) {
+            if (!strcmp(p->keyword, "sslmode")) {
+                const char* v = getenv("PGSSLMODE");
+                if (!v) {
+                    // libpq reads the old variable too
+                    const char* old = getenv("PGREQUIRESSL");
+                    v = old && *old == '1' ? "require" : system ? "verify-full" : nullptr;
+                }
+                if (setStricter(*p, "PGSSLMODE", v, SslModes, false, xsink)) {
+                    return -1;
+                }
+                auto i = values.find(p->keyword);
+                if (i != values.end()) {
+                    find(SslModes, i->second.c_str(), false, mode);
+                }
+            } else if (!strcmp(p->keyword, "ssl_min_protocol_version")) {
+                // an empty value is the same as no value for libpq
+                if (setStricter(*p, "PGSSLMINPROTOCOLVERSION", get("PGSSLMINPROTOCOLVERSION"), TlsVersions, true,
+                    xsink)) {
+                    return -1;
+                }
+            } else if (!strcmp(p->keyword, "channel_binding")) {
+                if (setStricter(*p, "PGCHANNELBINDING", getenv("PGCHANNELBINDING"), ChannelBinding, false, xsink)) {
+                    return -1;
+                }
+            } else if (!strcmp(p->keyword, "gssencmode")) {
+                const char* v = getenv("PGGSSENCMODE");
+                size_t pos;
+                if (v && !find(GssModes, v, false, pos)) {
+                    return raiseUnknown("PGGSSENCMODE", xsink);
+                }
+                // the encryption needs the Kerberos ticket of the process
+                if (v && pos == GssModeRequire) {
+                    return raiseImpossible("PGGSSENCMODE", xsink);
+                }
+            } else if (!strcmp(p->keyword, "require_auth")) {
+                if (setAuth(get("PGREQUIREAUTH"), xsink)) {
+                    return -1;
+                }
+            } else if (!strcmp(p->keyword, "requirepeer")) {
+                // the owner of the server that listens on a UNIX socket
+                if (const char* v = get("PGREQUIREPEER")) {
+                    values[p->keyword] = v;
+                }
+            }
+        }
+        // libpq verifies the server's certificate if there are trusted ones, also with "require"
+        if (mode >= SslModeRequire || system) {
+            setFile("sslrootcert", root);
+            setFile("sslcrl", get("PGSSLCRL"));
+            setFile("sslcrldir", get("PGSSLCRLDIR"));
+        }
+        return 0;
+    }
+
+    //! Returns true if the process demands something for the option
+    /** @param value the value to use, or nullptr to leave the option out: libpq then uses its own file, if there is one
+    */
+    bool get(const char* keyword, const char*& value) const {
+        auto i = values.find(keyword);
+        if (i == values.end()) {
+            return false;
+        }
+        value = i->second.empty() ? nullptr : i->second.c_str();
+        return true;
+    }
+
+    //! Adds the values that a message of libpq can give to the values that are masked
+    void addSecrets(qore_pgsql_redact::secret_list_t& secrets) const {
+        using qore_pgsql_redact::SecretKind;
+        for (const char* key : {"sslrootcert", "sslcrl", "sslcrldir", "requirepeer"}) {
+            auto i = values.find(key);
+            if (i != values.end() && i->second != "system") {
+                qore_pgsql_redact::add_secret(secrets, i->second, SecretKind::Exact);
+            }
+        }
+        if (!values.count("sslrootcert")) {
+            return;
+        }
+        // the files in the user's home directory, which libpq finds with either of these, depending on its version
+        std::vector<std::string> homes;
+        if (const char* home = get("HOME")) {
+            homes.push_back(home);
+        }
+#ifndef _WIN32
+        struct passwd pwd;
+        struct passwd* result = nullptr;
+        std::vector<char> buf(16384);
+        if (!getpwuid_r(geteuid(), &pwd, buf.data(), buf.size(), &result) && result && result->pw_dir) {
+            homes.push_back(result->pw_dir);
+        }
+#endif
+        for (const std::string& home : homes) {
+            for (const char* file : {"/.postgresql/root.crt", "/.postgresql/root.crl"}) {
+                qore_pgsql_redact::add_secret(secrets, home + file, SecretKind::Exact);
+            }
+        }
+    }
+
+private:
+    using words_t = std::vector<const char*>;
+
+    // the values that libpq knows, from the weakest to the strictest
+    static inline const words_t SslModes = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"};
+    static constexpr size_t SslModePrefer = 2;
+    static constexpr size_t SslModeRequire = 3;
+    static inline const words_t TlsVersions = {"TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"};
+    static inline const words_t ChannelBinding = {"disable", "prefer", "require"};
+    static inline const words_t GssModes = {"disable", "prefer", "require"};
+    static constexpr size_t GssModeRequire = 2;
+    // login methods; the first two need the login of the process
+    static inline const words_t Methods = {"gss", "sspi", "password", "md5", "scram-sha-256", "oauth", "none"};
+    static constexpr size_t NumProcessMethods = 2;
+
+    // the values to use; an empty one means that the option is left out
+    std::map<std::string, std::string> values;
+
+    // returns the value of a variable that is set and not empty
+    static const char* get(const char* var) {
+        const char* v = getenv(var);
+        return v && *v ? v : nullptr;
+    }
+
+    static bool find(const words_t& words, const char* v, bool nocase, size_t& pos) {
+        for (pos = 0; pos < words.size(); ++pos) {
+            if (!(nocase ? strcasecmp(v, words[pos]) : strcmp(v, words[pos]))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int raiseUnknown(const char* var, ExceptionSink* xsink) {
+        xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the %s environment variable has a value that is not known, so "
+            "it is not known what the process demands of its connections, and a connection that cannot use the "
+            "defaults of the process cannot be made", var);
+        return -1;
+    }
+
+    static int raiseImpossible(const char* var, ExceptionSink* xsink) {
+        xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the %s environment variable demands a login of the process, "
+            "so a connection that cannot use the defaults of the process cannot be made", var);
+        return -1;
+    }
+
+    // uses the value of the process if it is stricter than the compiled-in one
+    int setStricter(const PQconninfoOption& opt, const char* var, const char* v, const words_t& words, bool nocase,
+            ExceptionSink* xsink) {
+        if (!v) {
+            return 0;
+        }
+        size_t pos, compiled;
+        if (!find(words, v, nocase, pos)) {
+            return raiseUnknown(var, xsink);
+        }
+        if (!opt.compiled || !find(words, opt.compiled, nocase, compiled) || pos > compiled) {
+            values[opt.keyword] = words[pos];
+        }
+        return 0;
+    }
+
+    void setFile(const char* keyword, const char* v) {
+        values[keyword] = v ? v : "";
+    }
+
+    // the login methods that the process demands, without those that need the login of the process
+    int setAuth(const char* v, ExceptionSink* xsink) {
+        if (!v) {
+            return 0;
+        }
+        std::vector<bool> given(Methods.size());
+        bool negated = *v == '!';
+        std::string text(v);
+        for (size_t start = 0; start <= text.size();) {
+            size_t end = std::min(text.find(',', start), text.size());
+            std::string word = text.substr(start, end - start);
+            start = end + 1;
+            size_t pos;
+            // libpq accepts either methods or excluded methods, each once
+            if ((!word.empty() && word[0] == '!') != negated
+                || !find(Methods, word.c_str() + (negated ? 1 : 0), false, pos) || given[pos]) {
+                return raiseUnknown("PGREQUIREAUTH", xsink);
+            }
+            given[pos] = true;
+        }
+        std::string rv;
+        for (size_t i = 0; i < Methods.size(); ++i) {
+            // the methods of the process are always excluded
+            if (i < NumProcessMethods ? negated : given[i]) {
+                rv += rv.empty() ? "" : ",";
+                rv += negated ? "!" : "";
+                rv += Methods[i];
+            }
+        }
+        if (rv.empty()) {
+            return raiseImpossible("PGREQUIREAUTH", xsink);
+        }
+        values["require_auth"] = rv;
+        return 0;
+    }
+};
+
 //! Returns the value of an option that the connection string does not have, or nullptr to leave it out
 static inline const char* get_value(const PQconninfoOption& opt) {
     // the client's credentials: a file that is not given is looked for in the user's home directory
@@ -145,9 +381,12 @@ static inline const char* get_value(const PQconninfoOption& opt) {
 }
 
 //! Adds every option that libpq would complete from the process to a connection string
-/** @return 0 for OK, -1 if an exception was raised
+/** @param secrets the values that are masked in messages; the values of the process that are used are added
+
+    @return 0 for OK, -1 if an exception was raised
 */
-static inline int close_conninfo(QoreString& conninfo, ExceptionSink* xsink) {
+static inline int close_conninfo(QoreString& conninfo, qore_pgsql_redact::secret_list_t& secrets,
+        ExceptionSink* xsink) {
     char* err = nullptr;
     // the options of the libpq that is loaded, with the values of the string only
     OptionsHolder options(PQconninfoParse(conninfo.c_str(), &err), PQconninfoFree);
@@ -160,12 +399,20 @@ static inline int close_conninfo(QoreString& conninfo, ExceptionSink* xsink) {
         }
         return -1;
     }
+    ProcessRequirements required;
+    if (required.init(options.get(), xsink)) {
+        return -1;
+    }
+    required.addSecrets(secrets);
     for (const PQconninfoOption* p = options.get(); p->keyword; ++p) {
         if (p->val) {
             continue;
         }
-        // no value has a character that must be escaped, except possibly a compiled-in one
-        if (const char* value = get_value(*p)) {
+        const char* value;
+        if (!required.get(p->keyword, value)) {
+            value = get_value(*p);
+        }
+        if (value) {
             conninfo.sprintf(" %s='", p->keyword);
             for (; *value; ++value) {
                 if (*value == '\\' || *value == '\'') {

@@ -117,14 +117,21 @@ if (exists event) {
     A connection gets none of them if any code that configured it (that created the datasource, or set its user
     name, password, database, host or port) is governed by a sandbox that does not trust it with uncontrolled APIs,
     or runs with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, or acts for such code. The code that opens the
-    connection does not matter, and neither does the state of the process at that time, so every connection of a
-    pool and every reconnect is made in the same way. For such a connection:
+    connection does not matter, so every connection of a pool and every reconnect is made in the same way. For such a
+    connection:
     - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
       names the value that is missing, and no connection is made
     - the password must be given if the server asks for one; otherwise \c DBI:PGSQL:OPTION-ERROR is raised
     - an empty value is a value that is not given
     - the port and all other options have libpq's compiled-in defaults; no client certificate is sent, and logins with
       GSSAPI or SSPI are not made
+    - what the process demands of its connections keeps holding: a value that can only make a connection stricter is
+      used, and a weaker one is not. These are \c PGSSLMODE (and \c PGREQUIRESSL), \c PGSSLMINPROTOCOLVERSION,
+      \c PGCHANNELBINDING, \c PGREQUIREAUTH (never with GSSAPI or SSPI), \c PGREQUIREPEER, and, where the resulting mode
+      is \c require or stricter, the trusted certificates and revocation lists of the process (\c PGSSLROOTCERT,
+      \c PGSSLCRL, \c PGSSLCRLDIR, or the files of the user). No error gives any of these values
+    - if one of these variables has a value that is not known, or demands a login of the process (such as
+      \c PGGSSENCMODE with \c require), no such connection can be made (\c DBI:PGSQL:OPTION-ERROR)
     - if the \c PGSERVICE environment variable is set, no such connection can be made, as libpq then reads the service
       file in every case (\c DBI:PGSQL:OPTION-ERROR)
 
