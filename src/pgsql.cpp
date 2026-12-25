@@ -76,9 +76,9 @@ extern "C" DLLEXPORT void pgsql_qore_module_desc(QoreModuleInfo& mod_info) {
 
 static int pgsql_caps = DBI_CAP_TRANSACTION_MANAGEMENT
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-   // the driver declares the options that choose the connection target: none of its options does, so the setters of
-   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
-   // (qore#8346)
+   // the driver declares the options that choose the connection target: only "no-process-defaults" does (libpq
+   // completes the target with values of the process without it), so the setters of its other options are not counted
+   // as code that chose the connection in the sandbox checks of the Qore library (qore#8346)
    | DBI_CAP_DESTINATION_OPTIONS
 #endif
 #ifdef DBI_CAP_SERVER_AUTOCOMMIT
@@ -931,8 +931,9 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     // every option is registered with option flags, which is the driver's decision about the option: none of the
     // options can hold a credential or a connection string (no QDBI_OPT_SENSITIVE), so the Qore library can show
     // their values in the masked forms of a datasource, such as the safe URL of a db:// connection (qore#7070,
-    // module-pgsql#89).  The TLS options (sslmode, sslrootcert) choose which server is accepted and are registered
-    // with QDBI_OPT_DESTINATION (qore#9897); none of the other options chooses the connection target (qore#8346).
+    // module-pgsql#89).  The TLS options (sslmode, sslrootcert) choose which server is accepted, and
+    // "no-process-defaults" what libpq completes with values of the process: these are registered with
+    // QDBI_OPT_DESTINATION (qore#9897); none of the other options chooses the connection target (qore#8346).
     auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr,
             int flags = 0) {
 #ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
@@ -972,7 +973,13 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     register_plain_option(PGSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the connection uses only the values given in the "
         "datasource, and none that libpq takes from the process, such as environment variables, the password file or the "
         "name of the system user (default: False; always the case for a connection that code in a sandbox configured)",
-        boolTypeInfo);
+        boolTypeInfo,
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+        QDBI_OPT_DESTINATION
+#else
+        0
+#endif
+        );
 
     DBID_PGSQL = DBI.registerDriver("pgsql", methods, pgsql_caps);
 }

@@ -13,15 +13,14 @@
 
 #! an invented certificate and its key, for the listener and for the user
 const Certificate = "-----BEGIN CERTIFICATE-----
-MIIBkzCCATmgAwIBAgIUAu1zynVxhepNfM6VDPL8Gfkx+owwCgYIKoZIzj0EAwIw
-HjEcMBoGA1UEAwwTcGxhbnRlZC1jZXJ0aWZpY2F0ZTAgFw0yNjEyMjUwOTI1MjFa
-GA8yMTI2MTIwMTA5MjUyMVowHjEcMBoGA1UEAwwTcGxhbnRlZC1jZXJ0aWZpY2F0
-ZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNkkJPIRcbnx8Z01JYeFD7ZSviov
-5pOWB0zY7fSuIK+zAzx10hSOzmC1VjGaFtkBoQn0/dyp5rxBr7K5meHRDSSjUzBR
-MB0GA1UdDgQWBBSnxEBgk5MB31fx1V4lGvAz+1tYMzAfBgNVHSMEGDAWgBSnxEBg
-k5MB31fx1V4lGvAz+1tYMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
-MEUCIQCZ71Uv+8hLq42sEcdZG5X88zkOGdrI5ztRJS3eupuROQIgVGuGzLvxk+Gw
-GOolHUgeDIcQNv4+Xb2KFVLWP7sHFtY=
+MIIBbDCCAROgAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFwbGFudGVk
+LWF1dGhvcml0eTAgFw0yNjEyMjUxNjI0MDdaGA8yMTI1MDcxOTE2MjQwN1owHjEc
+MBoGA1UEAwwTcGxhbnRlZC1jZXJ0aWZpY2F0ZTBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABNkkJPIRcbnx8Z01JYeFD7ZSviov5pOWB0zY7fSuIK+zAzx10hSOzmC1
+VjGaFtkBoQn0/dyp5rxBr7K5meHRDSSjQjBAMB0GA1UdDgQWBBSnxEBgk5MB31fx
+1V4lGvAz+1tYMzAfBgNVHSMEGDAWgBTp5vCheIKkBXje0gmL0QbVbyOdUTAKBggq
+hkjOPQQDAgNHADBEAiBl80vDzRxTPxKrGpyBgVBH1P6IgE7qi0yMANmjnBooUQIg
+fzJjuW87qlA/wowm7jbYk8k26CrXPjUcyiEQQzZevBI=
 -----END CERTIFICATE-----
 ";
 const PrivateKey = "-----BEGIN PRIVATE KEY-----
@@ -31,13 +30,30 @@ lgdM2O30riCvswM8ddIUjs5gtVYxmhbZAaEJ9P3cqea8Qa+yuZnh0Q0k
 -----END PRIVATE KEY-----
 ";
 
-#! a list that revokes the invented certificate
+#! the invented authority that signed the certificate
+/** The certificate is not its own authority: OpenSSL does not look for a trusted certificate that is its own in a
+    revocation list from version 3.5.10 on
+*/
+const Authority = "-----BEGIN CERTIFICATE-----
+MIIBjzCCATWgAwIBAgIUBclV1NzfbI8d+hXvLOdGwTFlDr0wCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRcGxhbnRlZC1hdXRob3JpdHkwIBcNMjYxMjI1MTYyNDA3WhgP
+MjEyNTA3MTkxNjI0MDdaMBwxGjAYBgNVBAMMEXBsYW50ZWQtYXV0aG9yaXR5MFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1emdJeO06N2mCaI33lWt5ZyOP4IPK7vg
+fQAAnNvStWJ1rmeeymwTOSjaZ0gfUPPxkwY6FQZuXxuGuPmWhGKZK6NTMFEwHQYD
+VR0OBBYEFOnm8KF4gqQFeN7SCYvRBtVvI51RMB8GA1UdIwQYMBaAFOnm8KF4gqQF
+eN7SCYvRBtVvI51RMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIg
+KGWZY4VxTia8IgDNq/LhJRK0zsSwxCyP5P6De9oxe5UCIQDS7bvQcExsy98PsUat
+4cjFAOTPZMPmz5dXVPRTJCEFqw==
+-----END CERTIFICATE-----
+";
+
+#! the list of the authority that revokes the certificate
 const RevocationList = "-----BEGIN X509 CRL-----
-MIHhMIGIAgEBMAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3BsYW50ZWQtY2VydGlm
-aWNhdGUXDTI2MTIyNTEwMjEwM1oYDzIxMjUwNzE5MTAyMTAzWjAnMCUCFALtc8p1
-cYXqTXzOlQzy/Bn5MfqMFw0yNjEyMjUxMDIxMDNaoA4wDDAKBgNVHRQEAwIBATAK
-BggqhkjOPQQDAgNIADBFAiAZnM0tLQN5z83naNfQqoqiPFKYnLEzwoLXpslHFZNJ
-ZQIhAOdN1MGVRwfmtZqKISQXFgbSF8/IIPbUshyR5jISFGNL
+MIHLMHMCAQEwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRcGxhbnRlZC1hdXRob3Jp
+dHkXDTI2MTIyNTE2MjQwN1oYDzIxMjUwNzE5MTYyNDA3WjAUMBICAQEXDTI2MTIy
+NTE2MjQwN1qgDjAMMAoGA1UdFAQDAgEBMAoGCCqGSM49BAMCA0gAMEUCIQCi1uiI
+KbpJ2gOtMSXPea9zPHfGLOZNc+Ek8of4tiZOwwIgEW4Z7VRxrZ870PGeqVlIf8Zf
+KmHTKEXo3QXnvXKh02U=
 -----END X509 CRL-----
 ";
 
@@ -273,7 +289,9 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
         addTestCase("option", \testOption());
+        addTestCase("the option of a datasource lent to other code", \testLentOption());
         addTestCase("the option of an open connection", \testOpenOption());
+        addTestCase("the option of a pool lent to other code", \testLentPool());
         addTestCase("snapshots", \testSnapshot());
         addTestCase("pools and reconnects", \testPool());
         addTestCase("a host that does not answer", \testTimeout());
@@ -348,6 +366,39 @@ Datasource sub change(Datasource ds) {
 Datasource sub configure(hash<auto> config) {
     return new Datasource(config);
 }
+code sub get_reference(Datasource ds) {
+    return \\ds.setOption();
+}
+code sub get_closure(Datasource ds) {
+    return sub (string name, auto value) { ds.setOption(name, value); };
+}
+*string sub call_option(code c, string name, auto value) {
+    try {
+        c(name, value);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+hash<string, string> sub reset(Datasource ds) {
+    try {
+        ds.reset();
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+hash<string, string> sub open_config(AbstractDatasource ds, bool new_pool) {
+    hash<auto> config = ds.getConfigHash();
+    config.options.\"no-process-defaults\" = False;
+    return new_pool ? pool(config) : open(config);
+}
+*string sub set_option(Datasource ds, string name, auto value) {
+    try {
+        ds.setOption(name, value);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
 hash<string, string> sub use(Datasource ds) {
     try {
         ds.open();
@@ -361,11 +412,12 @@ hash<string, string> sub use(Datasource ds) {
     #! returns a Program with the restrictions of a kind of code
     static Program getProgram(string kind) {
         Program p(kind == "restricted" ? PO_NEW_STYLE | PO_NO_EXTERNAL_INFO : PO_NEW_STYLE);
-        if (kind == "sandboxed") {
+        if (kind == "sandboxed" || kind == "borrower") {
             SandboxManager sm();
             sm.setNetworkDefaultPolicy(True);
             sm.setFilesystemDefaultPolicy(True);
-            sm.setRawDatasourcePolicy(True);
+            # a borrower can only use the datasources that other code lends it
+            sm.setRawDatasourcePolicy(kind == "sandboxed");
             p.setSandboxManager(sm);
         }
         p.parse(Code, kind);
@@ -500,7 +552,7 @@ hash<string, string> sub use(Datasource ds) {
             "postgresql.key": PrivateKey,
         };
         on_exit {
-            map unlink(home + "/" + $1), (keys files) + "root.crt";
+            map unlink(home + "/" + $1), (keys files) + ("root.crt", "other.crt");
             rmdir(home);
         }
         foreach hash<auto> i in (files.pairIterator()) {
@@ -517,9 +569,9 @@ hash<string, string> sub use(Datasource ds) {
         assertTrue(open(config()).certificate);
         closed("certificate in the home directory", config(), check);
         # the files that the environment names
-        rename(home + "/postgresql.crt", home + "/root.crt");
+        rename(home + "/postgresql.crt", home + "/other.crt");
         assertFalse(open(config()).certificate);
-        setenv("PGSSLCERT", home + "/root.crt");
+        setenv("PGSSLCERT", home + "/other.crt");
         setenv("PGSSLKEY", home + "/postgresql.key");
         assertTrue(open(config()).certificate);
         closed("PGSSLCERT", config(), check);
@@ -666,7 +718,7 @@ hash<string, string> sub use(Datasource ds) {
             f.open2(files{key}, O_CREAT | O_WRONLY | O_TRUNC, 0600);
             f.write(text);
         };
-        write("good", Certificate);
+        write("good", Authority);
         write("bad", "no certificate\n");
         write("revoked", RevocationList);
         code good = sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
@@ -694,7 +746,7 @@ hash<string, string> sub use(Datasource ds) {
             closed(mode + ", not trusted", config(), refused);
             unsetenv("PGSSLROOTCERT");
             # the file in the home directory
-            write("home", Certificate);
+            write("home", Authority);
             closed(mode + ", trusted, home directory", config(), good);
             write("home", "no certificate\n");
             closed(mode + ", not trusted, home directory", config(), refused);
@@ -906,6 +958,82 @@ Datasource sub configure(hash<auto> config) {
         }
     }
 
+    #! code that may not have the values of the process does not get them by changing the option of a lent datasource
+    testLentOption() {
+        if (!inlist("DestinationOptions", dbi_get_driver_capability_list("pgsql"))) {
+            testSkip("this Qore has no DBI destination options (qore#8343)");
+        }
+        setenv("PGPASSWORD", Mark + "-password");
+        Program host = getProgram("host");
+        hash<auto> c = config() - "pass";
+        hash<auto> marked = c + {"options": {"no-process-defaults": True}};
+        foreach string kind in ("borrower", "sandboxed", "restricted") {
+            Program p = getProgram(kind);
+            foreach string name in ("no-process-defaults", "NO-PROCESS-DEFAULTS") {
+                foreach auto value in ((False, 0, "0", NOTHING)) {
+                    foreach string opener in (kind, "host") {
+                        foreach bool opened in (False, True) {
+                            string label = sprintf("%s, %s=%y, opened by %s, opened before: %y: ", kind, name, value,
+                                opener, opened);
+                            Datasource ds = host.callFunction("configure", marked);
+                            if (opened) {
+                                checkNoPassword(label + "before: ", host.callFunction("use", ds), listener.take());
+                            }
+                            *string err = p.callFunction("set_option", ds, name, value);
+                            assertEq(kind == "borrower" ? "DATASOURCE-ACCESS-DENIED" : NOTHING, err, label);
+                            checkNoPassword(label, (opener == "host" ? host : p).callFunction("use", ds),
+                                listener.take());
+                        }
+                    }
+                }
+            }
+            # a call reference and a closure of the other code, also when the host calls them, and a reset
+            foreach string way in ("get_reference", "get_closure") {
+                foreach string caller in (kind, "host") {
+                    foreach string func in ("use", "reset") {
+                        string label = sprintf("%s, %s called by %s, %s: ", kind, way, caller, func);
+                        Datasource ds = host.callFunction("configure", marked);
+                        code c = p.callFunction(way, ds);
+                        *string err = (caller == "host" ? host : p).callFunction("call_option", c,
+                            "no-process-defaults", False);
+                        assertEq(kind == "borrower" ? "DATASOURCE-ACCESS-DENIED" : NOTHING, err, label);
+                        checkNoPassword(label, host.callFunction(func, ds), listener.take());
+                    }
+                }
+            }
+            # a copy, and a datasource and a pool made from the configuration of the lent one
+            {
+                Datasource lent = host.callFunction("configure", marked);
+                Datasource copied = lent.copy();
+                assertEq(kind == "borrower" ? "DATASOURCE-ACCESS-DENIED" : NOTHING,
+                    p.callFunction("set_option", copied, "no-process-defaults", False), kind);
+                checkNoPassword(kind + ", copy: ", host.callFunction("use", copied), listener.take());
+                foreach bool pool in (False, True) {
+                    string label = sprintf("%s, configuration, pool: %y: ", kind, pool);
+                    hash<string, string> ex = p.callFunction("open_config", lent, pool);
+                    if (kind == "borrower") {
+                        assertEq("DATASOURCE-ACCESS-DENIED", ex.err, label + ex.desc);
+                        assertEq(0, listener.take().connections, label);
+                    } else {
+                        checkNoPassword(label, ex, listener.take());
+                    }
+                }
+            }
+            # an option that does not choose the connection leaves a connection of the host as it is
+            Datasource ds = host.callFunction("configure", c);
+            assertNothing(p.callFunction("set_option", ds, "application-name", "lent"), kind);
+            host.callFunction("use", ds);
+            hash<LoginInfo> info = listener.take();
+            assertEq(Mark + "-password", info.password, kind);
+            assertEq("lent", info.params.application_name, kind);
+        }
+        # the host can change its own datasource
+        Datasource ds = host.callFunction("configure", marked);
+        assertNothing(host.callFunction("set_option", ds, "no-process-defaults", False));
+        host.callFunction("use", ds);
+        assertEq(Mark + "-password", listener.take().password);
+    }
+
     #! getOption() gives the value with which the connection was opened, in whatever case the name is written
     testOpenOption() {
         *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
@@ -913,6 +1041,10 @@ Datasource sub configure(hash<auto> config) {
             testSkip("QORE_DB_CONNSTR_PGSQL is not set");
         }
         hash<auto> c = parse_datasource(connstr);
+        # with the option, a connection must name its host
+        if (!c.host.val()) {
+            c.host = "localhost";
+        }
         foreach string name in ("no-process-defaults", "NO-PROCESS-DEFAULTS") {
             foreach bool value in (True, False) {
                 Datasource ds(c + {"options": c.options + {name: value}});
@@ -925,6 +1057,29 @@ Datasource sub configure(hash<auto> config) {
                 }
             }
         }
+    }
+
+    #! a lent pool has no way to change its options, and its configuration gives other code no other connection
+    testLentPool() {
+        *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_PGSQL is not set");
+        }
+        hash<auto> c = parse_datasource(connstr);
+        # with the option, a connection must name its host
+        if (!c.host.val()) {
+            c.host = "localhost";
+        }
+        DatasourcePool dsp(c + {"options": c.options + {"no-process-defaults": True, "min": 1, "max": 2}});
+        assertFalse(dsp.hasCallableMethod("setOption"));
+        assertEq(True, dsp.getConfigHash().options."no-process-defaults");
+        foreach bool pool in (False, True) {
+            hash<string, string> ex = getProgram("borrower").callFunction("open_config", dsp, pool);
+            assertEq("DATASOURCE-ACCESS-DENIED", ex.err, ex.desc);
+        }
+        assertEq(True, dsp.getConfigHash().options."no-process-defaults");
+        # the lent pool still works
+        assertEq(1, dsp.selectRow("select 1 as a").a);
     }
 
     #! a connection that the host makes from its snapshot for other code

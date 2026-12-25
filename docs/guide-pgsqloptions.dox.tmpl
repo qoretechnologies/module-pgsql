@@ -39,8 +39,8 @@
     - \c "sslrootcert": a string option (unset by default) naming a file of trusted CA certificates used by libpq (\c sslrootcert) to verify the server certificate (or \c "system" with libpq 16 or later to use the operating system's trust store, which libpq requires with \c "verify-full").  Setting \c "sslrootcert" alone does not require TLS: pair it with \c "verify-ca" or \c "verify-full" (or \c "require").  An empty path or a file path that cannot be read raises \c DBI:PGSQL-OPTION-ERROR before connecting.  Because a file path names a file, it is checked against the filesystem restrictions (\c PO_NO_FILESYSTEM) and sandbox filesystem policy of the code that sets the option; a restricted or denied caller raises \c FILESYSTEM-ACCESS-DENIED.  See @ref pgsql_connection_options
     - \c "no-process-defaults": a boolean option (default: @ref False); when @ref True, the connection uses only the values
       given in the datasource and none of the process, as a connection that code in a sandbox has configured does in every
-      case; for code that opens connections with the values of somebody else; the name is accepted in any case; see
-      @ref pgsqlprocessvalues
+      case; for code that opens connections with the values of somebody else; the name is accepted in any case; the
+      option counts as one that chooses the connection target (see @ref pgsqlsandbox); see @ref pgsqlprocessvalues
 
     Options can be set in the \c Datasource or \c DatasourcePool constructors as in the following examples:
     @code{.py}

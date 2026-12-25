@@ -9,8 +9,9 @@
       only the values given in the datasource and none of the process: libpq's environment variables and the files of the
       user are not used, and an error names the value that is missing; what the process demands of its connections (TLS,
       trusted certificates, login methods) keeps holding (see @ref pgsqlprocessvalues)
-    - the new \c "no-process-defaults" option makes a connection in this way whoever configured it (see
-      @ref pgsqloptionsguide)
+    - the new \c "no-process-defaults" option makes a connection in this way whoever configured it; it is an option that
+      chooses the connection target, so code in a sandbox that may only use the datasources that other code lends it
+      cannot change it (see @ref pgsqloptionsguide)
 
     @section pgsql312 pgsql Driver Version 3.12
     - corrected reconnects after autocommit statements, the handling of failed and prepared transactions and

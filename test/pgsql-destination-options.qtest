@@ -11,9 +11,9 @@
 %requires pgsql
 %exec-class PgsqlDestinationOptionsTest
 
-#! The pgsql driver declares that none of its options chooses the connection target (qore#8346)
+#! The pgsql driver declares which of its options choose the connection target (qore#8346)
 /** The driver declares DBI_CAP_DESTINATION_OPTIONS and registers every option with option flags, none with
-    QDBI_OPT_DESTINATION or QDBI_OPT_SENSITIVE: the setter of an option is not code that chose the connection, so a
+    QDBI_OPT_SENSITIVE and only "no-process-defaults" with QDBI_OPT_DESTINATION: the setter of another option is not code that chose the connection, so a
     sandboxed setter of an option of a datasource that trusted code configured does not make its open checked
     against the setter's sandbox.  A driver that declares nothing counts the setter of every option (fail-closed).
 
@@ -46,6 +46,7 @@ nothing sub set_host(Datasource ds, string host) {
     constructor() : QUnit::Test("PgsqlDestinationOptionsTest", "1.0", \ARGV) {
         addTestCase("the driver declares its options", \testDeclared());
         addTestCase("a sandboxed option setter does not choose the connection", \testOptionSetter());
+        addTestCase("the option that chooses the target", \testTargetOption());
         set_return_value(main());
     }
 
@@ -150,5 +151,19 @@ nothing sub set_host(Datasource ds, string host) {
         string err = done.get(FixtureTimeout);
         assertNeq("NETWORK-ACCESS-DENIED", err, "the option setter did not choose the connection");
         assertNeq("NONE", err, "the fixture is no database server");
+    }
+
+    #! the option "no-process-defaults" chooses the target: libpq completes it with values of the process otherwise
+    testTargetOption() {
+        Program p = sandboxed();
+        Socket server();
+        server.bind("127.0.0.1:0", True);
+        server.listen();
+        on_exit server.close();
+        Datasource ds = configured(server.getSocketInfo().port);
+        p.callFunction("set_option", ds, "no-process-defaults", False);
+        Queue done = openInBackground(ds);
+        assertEq("NETWORK-ACCESS-DENIED", done.get(FixtureTimeout), "the option setter chose the connection");
+        assertFalse(server.isDataAvailable(0), "the driver did not connect");
     }
 }
