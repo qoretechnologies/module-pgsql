@@ -47,8 +47,8 @@
 //! Connections that take no value from the process
 /** libpq completes a connection string with values of the process that it runs in: environment variables, the user's
     password file, service file, client certificate and key, and Kerberos ticket, and the name of the system user.
-    Those belong to the host.  A connection that sandboxed code, or code that may not read external information or files,
-    has configured gets every option that libpq would complete explicitly instead.
+    Those belong to the host.  A connection that sandboxed code, or code acting for it, has configured gets every option
+    that libpq would complete explicitly instead.  Restricting parse options without a sandbox do not change anything.
 
     What the process demands of a connection keeps holding for these connections too: a value of the process that can
     only make a connection stricter is used, see ProcessRequirements.
@@ -64,25 +64,114 @@ constexpr const char* NoFile = "/dev/null/none";
 //! the datasource option for a connection that takes no value from the process, whoever configured it
 constexpr const char* NoProcessDefaults = "no-process-defaults";
 
-//! Returns true if the options of a datasource ask for a connection that takes no value from the process
+//! Reads a value of the no-process-defaults option
+/** An option in a datasource string is text, which the conversions of Qore do not read as a boolean, so the text is read
+    here; a value with no clear meaning is an error, as it would otherwise decide which login is used.
+
+    @param v the value: a boolean, 0 or 1, or one of these texts in any case: true, false, yes, no, on, off, 1, 0
+    @param on set to the value of the option
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
+*/
+static inline int parse_no_process_defaults(const QoreValue& v, bool& on, ExceptionSink* xsink) {
+    switch (v.getType()) {
+        case NT_NOTHING:
+            on = false;
+            return 0;
+        case NT_BOOLEAN:
+            on = v.getAsBool();
+            return 0;
+        case NT_INT: {
+            int64 i = v.getAsBigInt();
+            if (i == 0 || i == 1) {
+                on = i;
+                return 0;
+            }
+            break;
+        }
+        case NT_STRING: {
+            QoreString str(*v.get<const QoreStringNode>());
+            str.trim();
+            static const char* const on_text[] = {"true", "yes", "on", "1"};
+            static const char* const off_text[] = {"false", "no", "off", "0"};
+            for (const char* t : on_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = true;
+                    return 0;
+                }
+            }
+            for (const char* t : off_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = false;
+                    return 0;
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    // the value is not shown, as it can be a part of a datasource string that was split in another way than intended
+    xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the value of the '%s' option must be a boolean or one of the "
+        "texts true, false, yes, no, on, off, 1 and 0", NoProcessDefaults);
+    return -1;
+}
+
+//! Determines if the options of a datasource ask for a connection that takes no value from the process
 /** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
     than once in different spellings, one true value is enough.
 
     @param opts the options of the datasource; can be nullptr
+    @param on set to true if the connection must not take any value from the process
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
 */
-static inline bool wants_no_process_defaults(const QoreHashNode* opts) {
+static inline int wants_no_process_defaults(const QoreHashNode* opts, bool& on, ExceptionSink* xsink) {
+    on = false;
     if (opts) {
         ConstHashIterator hi(opts);
         while (hi.next()) {
-            if (!strcasecmp(hi.getKey(), NoProcessDefaults) && hi.get().getAsBool()) {
-                return true;
+            if (!strcasecmp(hi.getKey(), NoProcessDefaults)) {
+                bool value;
+                if (parse_no_process_defaults(hi.get(), value, xsink)) {
+                    return -1;
+                }
+                on = on || value;
             }
         }
     }
-    return false;
+    return 0;
 }
 
 using OptionsHolder = std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>;
+
+#ifdef _QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS
+//! Returns true if sandboxed code, or code acting for it, made an entry of the record of a datasource
+/** Code of a library module that sandboxed code called is recorded with the sandbox of its caller.  A sandbox that
+    permits uncontrolled APIs does not count, as its code can read the values of the process itself, unless the code (or
+    the code that it acted for) is restricted from them.
+*/
+static inline bool is_sandboxed_chooser(const QoreDatasourceConnectChoosers& choosers, size_t i,
+        ExceptionSink* xsink) {
+    // a record that cannot be read is never a permission
+    QoreModuleCommandRestrictions r;
+    QoreParseOptions caller;
+    if (!choosers.getRestrictions(i, r) || !choosers.getCallerDomainRestrictions(i, caller) || r.isSandboxed()
+        || !choosers.allowsUncontrolledApis(i)) {
+        return true;
+    }
+    ReferenceHolder<QoreSandboxManager> sm(choosers.getPolicyManagerRef(i), xsink);
+    if (!sm) {
+        return false;
+    }
+    // libpq reads the environment and files
+    QoreParseOptions restricting(PO_NO_EXTERNAL_INFO);
+    restricting |= QoreParseOptions(PO_NO_FILESYSTEM);
+    return r.hasAny(restricting) || caller.hasAny(restricting);
+}
+#endif
 
 //! Determines if the connection may use values of the process
 /** @param host_values set to false if the connection must not take any value from the process
@@ -94,7 +183,11 @@ static inline int check_chooser(const Datasource* ds, bool& host_values, Excepti
     {
         // the code that configured the connection can also say so
         ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
-        if (wants_no_process_defaults(*opts)) {
+        bool on;
+        if (wants_no_process_defaults(*opts, on, xsink)) {
+            return -1;
+        }
+        if (on) {
             return 0;
         }
     }
@@ -103,25 +196,17 @@ static inline int check_chooser(const Datasource* ds, bool& host_values, Excepti
     if (ds->getConnectChoosers(choosers, xsink)) {
         return -1;
     }
-    // libpq reads the environment and files
-    QoreParseOptions restricting(PO_NO_EXTERNAL_INFO);
-    restricting |= QoreParseOptions(PO_NO_FILESYSTEM);
     size_t num = choosers.size();
     for (size_t i = 0; i < num; ++i) {
-        // a record that cannot be read is never a permission
-        QoreModuleCommandRestrictions r;
-        QoreParseOptions caller;
-        if (!choosers.getRestrictions(i, r) || r.isSandboxed() || r.hasAny(restricting)
-            || !choosers.getCallerDomainRestrictions(i, caller) || caller.hasAny(restricting)
-            || !choosers.allowsUncontrolledApis(i)) {
+        if (is_sandboxed_chooser(choosers, i, xsink)) {
             return 0;
         }
     }
     // a datasource always has a creator
     host_values = num > 0;
-#elif defined(QORE_HAVE_CALLER_AMBIENT_PREDICATES)
+#elif defined(_QORE_HAS_SANDBOX_UNCONTROLLED_API_POLICY)
     // a Qore library without the record: the code that opens the connection decides
-    host_values = qore_caller_may_receive_host_secrets();
+    host_values = qore_sandbox_allows_uncontrolled_apis(QoreSandboxManagerHelper::Policy);
 #else
     host_values = true;
 #endif
@@ -162,12 +247,15 @@ static inline int check_values(const Datasource* ds, ExceptionSink* xsink) {
 class ProcessRequirements {
 public:
     //! Reads the environment
-    /** @param options the options of the libpq that is loaded; a variable that it does not know has no effect
+    /** @param options the options of the libpq that is loaded, with the values that the connection has itself; a
+            variable that it does not know has no effect
 
         @return 0 for OK, -1 if an exception was raised
     */
     int init(const PQconninfoOption* options, ExceptionSink* xsink) {
-        const char* root = get("PGSSLROOTCERT");
+        // trusted certificates of the connection replace those of the process and their revocation lists
+        const char* own_root = getOwn(options, "sslrootcert");
+        const char* root = own_root ? own_root : get("PGSSLROOTCERT");
         // the certificates of the system instead of a file; libpq raises the default mode with it
         bool system = root && PQlibVersion() >= 160000 && !strcmp(root, "system");
         size_t mode = SslModePrefer;
@@ -179,11 +267,22 @@ public:
                     const char* old = getenv("PGREQUIRESSL");
                     v = old && *old == '1' ? "require" : system ? "verify-full" : nullptr;
                 }
+                if (own_root && system && !p->val) {
+                    v = "verify-full";
+                }
                 if (setStricter(*p, "PGSSLMODE", v, SslModes, false, xsink)) {
                     return -1;
                 }
                 auto i = values.find(p->keyword);
-                if (i != values.end()) {
+                size_t own;
+                if (p->val && find(SslModes, p->val, false, own)) {
+                    // the stricter one of the mode of the connection and the one that the process demands
+                    if (i != values.end() && find(SslModes, i->second.c_str(), false, mode) && mode > own) {
+                        continue;
+                    }
+                    values.erase(p->keyword);
+                    mode = own;
+                } else if (i != values.end()) {
                     find(SslModes, i->second.c_str(), false, mode);
                 }
             } else if (!strcmp(p->keyword, "ssl_min_protocol_version")) {
@@ -218,7 +317,7 @@ public:
             }
         }
         // libpq verifies the server's certificate if there are trusted ones, also with "require"
-        if (mode >= SslModeRequire || system) {
+        if (!own_root && (mode >= SslModeRequire || system)) {
             setFile("sslrootcert", root);
             setFile("sslcrl", get("PGSSLCRL"));
             setFile("sslcrldir", get("PGSSLCRLDIR"));
@@ -226,7 +325,7 @@ public:
         return 0;
     }
 
-    //! Returns true if the process demands something for the option
+    //! Returns true if the process demands something for the option, also if the connection has a value itself
     /** @param value the value to use, or nullptr to leave the option out: libpq then uses its own file, if there is one
     */
     bool get(const char* keyword, const char*& value) const {
@@ -292,6 +391,16 @@ private:
     static const char* get(const char* var) {
         const char* v = getenv(var);
         return v && *v ? v : nullptr;
+    }
+
+    // returns the value of an option that the connection has itself and that is not empty
+    static const char* getOwn(const PQconninfoOption* options, const char* keyword) {
+        for (const PQconninfoOption* p = options; p->keyword; ++p) {
+            if (!strcmp(p->keyword, keyword)) {
+                return p->val && *p->val ? p->val : nullptr;
+            }
+        }
+        return nullptr;
     }
 
     static bool find(const words_t& words, const char* v, bool nocase, size_t& pos) {
@@ -434,11 +543,11 @@ static inline int close_conninfo(QoreString& conninfo, qore_pgsql_redact::secret
     }
     required.addSecrets(secrets);
     for (const PQconninfoOption* p = options.get(); p->keyword; ++p) {
-        if (p->val) {
-            continue;
-        }
         const char* value;
         if (!required.get(p->keyword, value)) {
+            if (p->val) {
+                continue;
+            }
             value = get_value(*p);
         }
         if (value) {

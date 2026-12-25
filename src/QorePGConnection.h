@@ -885,8 +885,7 @@ public:
             return parseTcpUserTimeoutOption(val, opt_tcp_user_timeout, xsink);
         }
         if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS)) {
-            opt_no_process_defaults = val.getAsBool();
-            return 0;
+            return qore_pgsql_defaults::parse_no_process_defaults(val, opt_no_process_defaults, xsink);
         }
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME)) {
             QoreStringValueHelper str(val);

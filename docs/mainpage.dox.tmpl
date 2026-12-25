@@ -114,12 +114,14 @@ if (exists event) {
     \c PGPASSWORD, \c PGHOST and the others), the user's password file, service file and TLS files (client certificate
     and key, trusted certificates, revocation list), the Kerberos ticket, and the name of the system user.
 
-    A connection gets none of them if any code that configured it (that created the datasource, or set its user
-    name, password, database, host or port, or the \c "no-process-defaults" option) is governed by a sandbox that does not trust it with uncontrolled APIs,
-    or runs with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, or acts for such code, or if the \c "no-process-defaults"
-    option is @ref True (@ref False does not change anything for such code). The code that opens the
-    connection does not matter, so every connection of a pool and every reconnect is made in the same way. For such a
-    connection:
+    A connection gets none of them if any code that configured it runs in a sandbox (with a \c SandboxManager) or acts
+    for such code, or if the \c "no-process-defaults" option is on (switching it off does not change anything for code
+    in a sandbox). The code that configured it is the code that created the datasource, or set its user name, password,
+    database, host or port, or an option that chooses the connection target (\c "sslmode", \c "sslrootcert" or
+    \c "no-process-defaults"). A sandbox that permits uncontrolled APIs counts only if the code also may not read
+    external information or files (\c PO_NO_EXTERNAL_INFO, \c PO_NO_FILESYSTEM); these parse options without a sandbox
+    do not change anything. The code that opens the connection does not matter, so every connection of a pool and every
+    reconnect is made in the same way. For such a connection:
     - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
       names the value that is missing, and no connection is made
     - the password must be given if the server asks for one; otherwise \c DBI:PGSQL:OPTION-ERROR is raised
@@ -131,6 +133,8 @@ if (exists event) {
       \c PGCHANNELBINDING, \c PGREQUIREAUTH (never with GSSAPI or SSPI), \c PGREQUIREPEER, and, where the resulting mode
       is \c require or stricter, the trusted certificates and revocation lists of the process (\c PGSSLROOTCERT,
       \c PGSSLCRL, \c PGSSLCRLDIR, or the files of the user). No error gives any of these values
+    - the stricter one of the \c "sslmode" option and \c PGSSLMODE is used, and the trusted certificates of the
+      \c "sslrootcert" option replace those of the process with their revocation lists
     - if one of these variables has a value that is not known, or demands a login of the process (such as
       \c PGGSSENCMODE with \c require), no such connection can be made (\c DBI:PGSQL:OPTION-ERROR)
     - if the \c PGSERVICE environment variable is set, no such connection can be made, as libpq then reads the service
@@ -162,9 +166,9 @@ if (exists event) {
     to the destinations checked when the connection was opened without checking the policies again.
 
     The connection is checked against the policy of the code that chose it.  In a %Qore version with DBI destination
-    options (\c QORE_HAVE_DBI_DESTINATION_OPTIONS), the driver declares that only one of its options chooses the
-    connection target (\c DBI_CAP_DESTINATION_OPTIONS), \c "no-process-defaults", without which libpq completes the
-    target with values of the process: code that only sets another option of a datasource that other code configured has
+    options (\c QORE_HAVE_DBI_DESTINATION_OPTIONS), the driver declares which of its options choose the connection target
+    (\c DBI_CAP_DESTINATION_OPTIONS): \c "sslmode" and \c "sslrootcert", which decide what server is accepted, and
+    \c "no-process-defaults", without which libpq completes the target with values of the process. Code that only sets another option of a datasource that other code configured has
     not chosen the connection, and its sandbox does not check the open.  With an older %Qore
     version, the setter of any option counts as code that chose the connection.
 

@@ -76,9 +76,10 @@ extern "C" DLLEXPORT void pgsql_qore_module_desc(QoreModuleInfo& mod_info) {
 
 static int pgsql_caps = DBI_CAP_TRANSACTION_MANAGEMENT
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-   // the driver declares the options that choose the connection target: only "no-process-defaults" does (libpq
-   // completes the target with values of the process without it), so the setters of its other options are not counted
-   // as code that chose the connection in the sandbox checks of the Qore library (qore#8346)
+   // the driver declares the options that choose the connection target: the TLS options and
+   // "no-process-defaults" do (libpq completes the target with values of the process without it), so the setters of
+   // its other options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // (qore#8346)
    | DBI_CAP_DESTINATION_OPTIONS
 #endif
 #ifdef DBI_CAP_SERVER_AUTOCOMMIT

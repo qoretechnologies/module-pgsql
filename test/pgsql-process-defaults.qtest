@@ -2,6 +2,7 @@
 # -*- mode: qore; indent-tabs-mode: nil -*-
 
 %modern
+%no-child-restrictions
 %requires QUnit
 %requires FsUtil
 %prepend-module-path "${SCRIPT_DIR}/../build"
@@ -226,11 +227,30 @@ class LoginListener {
 #! Whose values a connection of the pgsql driver gets
 /** The client library completes a connection with values of the process: environment variables, the files of the user
     (password, service, certificate), the Kerberos ticket and the name of the user.  A connection that code in a
-    sandbox, or code that may not read external information or files, has configured gets none of them.
+    sandbox has configured gets none of them.  Parse options alone do not make a sandbox.
 
     All names and values are invented, and every connection is made to a listener of the test.
 */
 class PgsqlProcessDefaultsTest inherits QUnit::Test {
+    public {
+        #! the options of the kinds of code that may not read external information or files
+        const KindOptions = {
+            "restricted": PO_NO_EXTERNAL_INFO,
+            "restricted-files": PO_NO_FILESYSTEM,
+            "no-external-info": PO_NO_EXTERNAL_INFO,
+            "no-files": PO_NO_FILESYSTEM,
+        };
+
+        #! the kinds of code in a sandbox; the value is True if the sandbox permits uncontrolled APIs
+        const Sandboxes = {
+            "sandboxed": False,
+            "borrower": False,
+            "restricted": True,
+            "restricted-files": True,
+            "trusted": True,
+        };
+    }
+
     private {
         #! a prefix that only values of the process have
         const Mark = "planted";
@@ -283,12 +303,15 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("connection options", \testChecked());
         addTestCase("TLS that the process demands", \testDemandTls());
         addTestCase("trusted certificates that the process demands", \testDemandTrust());
+        addTestCase("the TLS options of the connection", \testOwnTls());
         addTestCase("login methods that the process demands", \testDemandAuth());
         addTestCase("the server's user that the process demands", \testDemandPeer());
         addTestCase("Kerberos", \testKerberos());
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
+        addTestCase("parse options without a sandbox", \testParseOptions());
         addTestCase("option", \testOption());
+        addTestCase("texts of the option", \testOptionText());
         addTestCase("the option of a datasource lent to other code", \testLentOption());
         addTestCase("the option of an open connection", \testOpenOption());
         addTestCase("the option of a pool lent to other code", \testLentPool());
@@ -410,17 +433,18 @@ hash<string, string> sub use(Datasource ds) {
 ";
 
     #! returns a Program with the restrictions of a kind of code
-    static Program getProgram(string kind) {
-        Program p(kind == "restricted" ? PO_NEW_STYLE | PO_NO_EXTERNAL_INFO : PO_NEW_STYLE);
-        if (kind == "sandboxed" || kind == "borrower") {
+    static Program getProgram(string kind, string code = Code) {
+        Program p(PO_NEW_STYLE | (KindOptions{kind} ?? 0));
+        if (exists Sandboxes{kind}) {
             SandboxManager sm();
+            sm.setUncontrolledApiPolicy(Sandboxes{kind});
             sm.setNetworkDefaultPolicy(True);
             sm.setFilesystemDefaultPolicy(True);
             # a borrower can only use the datasources that other code lends it
-            sm.setRawDatasourcePolicy(kind == "sandboxed");
+            sm.setRawDatasourcePolicy(kind != "borrower");
             p.setSandboxManager(sm);
         }
-        p.parse(Code, kind);
+        p.parse(code, kind);
         return p;
     }
 
@@ -741,8 +765,7 @@ hash<string, string> sub use(Datasource ds) {
             closed(mode + ", revoked", config(), refused);
             unsetenv("PGSSLCRL");
             setenv("PGSSLROOTCERT", files.bad);
-            # the host sees the name of the file
-            assertRegex(Mark + "-bad", getProgram("host").callFunction("open", config()).desc);
+            assertRegex("root certificate file", getProgram("host").callFunction("open", config()).desc);
             closed(mode + ", not trusted", config(), refused);
             unsetenv("PGSSLROOTCERT");
             # the file in the home directory
@@ -760,6 +783,111 @@ hash<string, string> sub use(Datasource ds) {
         unsetenv("PGSSLMODE");
         setenv("PGSSLROOTCERT", files.bad);
         closed("no mode", config(), good);
+    }
+
+    #! the TLS options of a connection hold, except where the process demands more
+    testOwnTls() {
+        code checkSent = sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            assertEq("own-pass", i.password, label + ex.desc);
+        };
+        # the listener does not offer TLS
+        foreach string mode in ("disable", "allow", "prefer") {
+            hash<auto> c = config({"options": {"sslmode": mode}});
+            closed("sslmode=" + mode, c, sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+                checkSent(label, ex, i);
+                # with "allow" the client asks for TLS only after a login without it was refused
+                assertEq(mode != "disable", i.tls, label);
+            });
+            # the process demands more
+            foreach string demand in ("require", "verify-ca", "verify-full") {
+                setenv("PGSSLMODE", demand);
+                closed(sprintf("sslmode=%s, PGSSLMODE=%s", mode, demand), c, \checkNothingSent());
+                unsetenv("PGSSLMODE");
+            }
+        }
+        # the process demands less
+        foreach string mode in ("require", "verify-ca", "verify-full") {
+            foreach string demand in ("disable", "prefer", "require") {
+                setenv("PGSSLMODE", demand);
+                closed(sprintf("sslmode=%s, PGSSLMODE=%s", mode, demand), config({"options": {"sslmode": mode}}),
+                    \checkNothingSent());
+            }
+        }
+        unsetenv("PGSSLMODE");
+        # a value of the process that is not known is an error in every case
+        setenv("PGSSLMODE", Mark);
+        closed("unknown", config({"options": {"sslmode": "require"}}), sub (string label, hash<string, string> ex,
+                hash<LoginInfo> i) {
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+            assertEq(0, i.connections, label);
+        });
+        unsetenv("PGSSLMODE");
+
+        listener.tls = True;
+        hash<string, string> files = {
+            "good": dir.path + "/own-good.crt",
+            "other": dir.path + "/own-other.crt",
+            "bad": dir.path + "/" + Mark + "-bad.crt",
+            "trusted": dir.path + "/" + Mark + "-good.crt",
+            "revoked": dir.path + "/" + Mark + "-revoked.crl",
+        };
+        on_exit map unlink($1), files.iterator();
+        hash<string, string> texts = {
+            "good": Authority,
+            "other": Certificate,
+            "bad": "no certificate\n",
+            "trusted": Authority,
+            "revoked": RevocationList,
+        };
+        foreach hash<auto> i in (texts.pairIterator()) {
+            File f();
+            f.open2(files{i.key}, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(i.value);
+        }
+        hash<auto> verify = {"sslmode": "verify-ca"};
+        # no trusted certificates; those of the process are used
+        closed("no certificates", config({"options": verify}), \checkNothingSent());
+        # a mode of the process that verifies nothing does not replace the stricter one of the connection
+        foreach string demand in ("disable", "allow", "prefer", "require") {
+            setenv("PGSSLMODE", demand);
+            foreach string mode in ("verify-ca", "verify-full") {
+                closed(sprintf("no certificates, sslmode=%s, PGSSLMODE=%s", mode, demand),
+                    config({"options": {"sslmode": mode}}), \checkNothingSent());
+            }
+        }
+        unsetenv("PGSSLMODE");
+        setenv("PGSSLROOTCERT", files.trusted);
+        closed("certificates of the process", config({"options": verify}), checkSent);
+        setenv("PGSSLCRL", files.revoked);
+        closed("revocation list of the process", config({"options": verify}), \checkNothingSent());
+        # the connection's own certificates replace those of the process with their revocation list
+        closed("own certificates, revocation list of the process",
+            config({"options": verify + {"sslrootcert": files.good}}), checkSent);
+        setenv("PGSSLROOTCERT", files.bad);
+        closed("own certificates", config({"options": verify + {"sslrootcert": files.good}}), checkSent);
+        # also where the process demands the verification
+        setenv("PGSSLMODE", "verify-ca");
+        closed("own certificates, PGSSLMODE", config({"options": {"sslrootcert": files.good}}), checkSent);
+        setenv("PGSSLROOTCERT", files.trusted);
+        unsetenv("PGSSLCRL");
+        closed("own certificates, not the server's", config({"options": {"sslrootcert": files.other}}),
+            \checkNothingSent());
+        # the certificates of the system need the strictest mode
+        foreach string var in ("PGSSLMODE", "PGSSLROOTCERT") {
+            unsetenv(var);
+        }
+        foreach *string demand in ((NOTHING, "disable", "require")) {
+            if (demand) {
+                setenv("PGSSLMODE", demand);
+            }
+            closed(sprintf("system, PGSSLMODE=%s", demand ?? "none"), config({"options": {"sslrootcert": "system"}}),
+                sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+                    checkNothingSent(label, ex, i);
+                    # the server is refused, not the options: libpq accepts no weaker mode with these certificates
+                    assertNRegex("weak sslmode", ex.desc, label);
+                });
+        }
+        unsetenv("PGSSLMODE");
     }
 
     testDemandAuth() {
@@ -874,25 +1002,110 @@ hash<string, string> sub use(Datasource ds) {
             checkNoPassword("changed, " + kind + ": ", ex, listener.take());
         }
         # code that may read external information, but no files
-        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
-        p.parse(Code, "no-files");
+        Program p = getProgram("restricted-files");
         checkNoPassword("no files: ", host.callFunction("use", p.callFunction("configure", c)), listener.take());
         # a library module acts for the code that calls it
-        p = new Program(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
-        p.parse("%modern
+        string code = "%modern
 %requires pgsql
 %requires DatasourceMaker
 Datasource sub configure(hash<auto> config) {
     return make_datasource(config);
 }
-", "module");
-        checkNoPassword("module: ", host.callFunction("use", p.callFunction("configure", c)), listener.take());
+";
+        foreach string kind in ("sandboxed", "restricted") {
+            p = getProgram(kind, code);
+            checkNoPassword("module, " + kind + ": ", host.callFunction("use", p.callFunction("configure", c)),
+                listener.take());
+        }
         host.callFunction("use", make_datasource(c));
         assertEq(Mark + "-password", listener.take().password);
         # a connection that the host configured is the host's, also when the other code opens it
         Datasource ds = host.callFunction("configure", c);
         getProgram("restricted").callFunction("use", ds);
         assertEq(Mark + "-password", listener.take().password);
+    }
+
+    #! parse options without a sandbox change nothing, and neither does a sandbox that permits uncontrolled APIs
+    testParseOptions() {
+        setenv("PGUSER", Mark + "-user");
+        setenv("PGPASSWORD", Mark + "-password");
+        hash<auto> c = config() - ("user", "pass");
+        Program host = getProgram("host");
+        foreach string kind in ("no-external-info", "no-files", "trusted") {
+            Program p = getProgram(kind);
+            code check = sub (string label) {
+                hash<LoginInfo> info = listener.take();
+                assertEq(Mark + "-user", info.params.user, kind + ", " + label);
+                assertEq(Mark + "-password", info.password, kind + ", " + label);
+            };
+            p.callFunction("open", c);
+            check("open");
+            p.callFunction("pool", c);
+            check("pool");
+            host.callFunction("use", p.callFunction("configure", c));
+            check("opened by the host");
+            p.callFunction("use", host.callFunction("configure", c));
+            check("configured by the host");
+            Program m = getProgram(kind, "%modern
+%requires pgsql
+%requires DatasourceMaker
+Datasource sub configure(hash<auto> config) {
+    return make_datasource(config);
+}
+");
+            host.callFunction("use", m.callFunction("configure", c));
+            check("module");
+            # the option has its effect here too
+            checkNoPassword(kind + ", option: ", p.callFunction("open", c + {
+                "user": "own-user",
+                "options": {"no-process-defaults": True},
+            }), listener.take());
+        }
+    }
+
+    #! an option in a datasource string is a text, whatever rules for boolean values the code has
+    testOptionText() {
+        setenv("PGPASSWORD", Mark + "-password");
+        string str = sprintf("pgsql:own-user@own-db%%127.0.0.1:%d", listener.port);
+        hash<auto> c = config() - "pass";
+        foreach string head in ("%modern", "%new-style\n%strict-bool-eval", "%new-style\n%perl-bool-eval") {
+            Program p = getProgram("host", replace(Code, "%modern", head));
+            foreach string value in ("true", "TRUE", "True", "yes", "on", "1", " true ") {
+                string label = sprintf("%y, %y: ", head, value);
+                checkNoPassword(label + "string: ", p.callFunction("open_string",
+                    sprintf("%s{no-process-defaults=%s}", str, value)), listener.take());
+                checkNoPassword(label + "hash: ", p.callFunction("open", c + {
+                    "options": {"no-process-defaults": value},
+                }), listener.take());
+            }
+            foreach string value in ("false", "FALSE", "no", "off", "0") {
+                string label = sprintf("%y, %y: ", head, value);
+                p.callFunction("open_string", sprintf("%s{no-process-defaults=%s}", str, value));
+                assertEq(Mark + "-password", listener.take().password, label);
+                p.callFunction("open", c + {"options": {"no-process-defaults": value}});
+                assertEq(Mark + "-password", listener.take().password, label);
+            }
+            # a value with no clear meaning is an error that does not show it, and no connection is made
+            foreach auto value in (("maybe", "tru", "2", "00", "", 2, -1, 1.0, ("true",))) {
+                string label = sprintf("%y, %y: ", head, value);
+                foreach string func in ("open", "pool") {
+                    hash<string, string> ex = p.callFunction(func, c + {"options": {"No-Process-Defaults": value}});
+                    assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+                    assertRegex("no-process-defaults", ex.desc, label);
+                    assertEq(-1, ex.desc.find("maybe"), label);
+                    assertEq(0, listener.take().connections, label);
+                }
+            }
+            hash<string, string> ex = p.callFunction("open_string", str + "{no-process-defaults=maybe}");
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, ex.desc);
+            assertEq(0, listener.take().connections, head);
+            # also if another spelling of the option has a clear value
+            ex = p.callFunction("open", c + {
+                "options": {"no-process-defaults": True, "NO-PROCESS-DEFAULTS": "maybe"},
+            });
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, ex.desc);
+            assertEq(0, listener.take().connections, head);
+        }
     }
 
     #! the option has the same effect for code without restrictions
@@ -942,10 +1155,12 @@ Datasource sub configure(hash<auto> config) {
             ds = host.callFunction("configure", c);
             ds.setOption(name, True);
             checkNoPassword(label + "set: ", host.callFunction("use", ds), listener.take());
-            # one true value is enough
-            checkNoPassword(label + "two: ", host.callFunction("open", c + {
-                "options": {"no-process-defaults": False, name: True},
-            }), listener.take());
+            # one true value is enough, whichever is first
+            foreach bool value in ((False, True)) {
+                checkNoPassword(sprintf("%stwo, first %y: ", label, value), host.callFunction("open", c + {
+                    "options": {"no-process-defaults": value, name: !value},
+                }), listener.take());
+            }
             host.callFunction("open", c + {"options": {name: False}});
             assertEq(Mark + "-password", listener.take().password, label + "False");
         }
@@ -1052,6 +1267,8 @@ Datasource sub configure(hash<auto> config) {
                 on_exit {
                     ds.close();
                 }
+                # a value with no clear meaning does not change it
+                assertThrows("DBI:PGSQL:OPTION-ERROR", \ds.setOption(), (name, "maybe"));
                 foreach string other in ("no-process-defaults", "No-Process-Defaults") {
                     assertEq(value, ds.getOption(other), sprintf("%s %y: %s", name, value, other));
                 }
@@ -1171,14 +1388,12 @@ hash<string, string> sub pool(hash<auto> config) {
                 checkNoPassword(kind + ": ", p.callFunction("use", ds), listener.take());
             }
         }
-        Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
-        p.parse(code, "pool");
+        Program p = getProgram("restricted", code);
         listener.take();
         hash<string, string> ex = p.callFunction("pool", c);
         checkNoPassword("pool: ", ex, listener.take());
         # a notification listener has a connection of its own
-        p = new Program(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
-        p.parse("%modern
+        p = getProgram("restricted", "%modern
 %requires pgsql
 hash<string, string> sub wait(string connstr) {
     try {
@@ -1188,7 +1403,7 @@ hash<string, string> sub wait(string connstr) {
         return {\"err\": ex.err, \"desc\": ex.desc};
     }
 }
-", "listener");
+");
         ex = p.callFunction("wait", sprintf("pgsql:own-user@own-db%%127.0.0.1:%d", listener.port));
         checkNoPassword("listener: ", ex, listener.take());
     }
