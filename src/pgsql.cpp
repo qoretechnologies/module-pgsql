@@ -372,6 +372,11 @@ static int pgsql_get_targets(Datasource* ds, std::vector<PgsqlTarget>& targets, 
         "cannot connect to the addresses checked against the sandbox only; libpq 12 or later is required");
     return -1;
 #endif
+    bool host_values;
+    if (qore_pgsql_defaults::check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_pgsql_defaults::check_values(ds, xsink))) {
+        return -1;
+    }
     QoreString conninfo;
     pgsql_conninfo(ds, conninfo);
     char* err = nullptr;
@@ -386,7 +391,9 @@ static int pgsql_get_targets(Datasource* ds, std::vector<PgsqlTarget>& targets, 
         }
         return -1;
     }
-    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> defaults(PQconndefaults(), PQconninfoFree);
+    // a connection that takes no value from the process has only the compiled-in defaults
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> defaults(
+        host_values ? PQconndefaults() : PQconninfoParse("", nullptr), PQconninfoFree);
     if (!defaults) {
         xsink->raiseException("DBI:PGSQL:ERROR", "could not allocate the PostgreSQL connection defaults");
         return -1;
@@ -628,6 +635,12 @@ static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
     // the debug output does not name the connection's values
     printd(5, "qore_pgsql_open() datasource %p\n", ds);
 
+    bool host_values;
+    if (qore_pgsql_defaults::check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_pgsql_defaults::check_values(ds, xsink))) {
+        return -1;
+    }
+
     // string for connection arguments
     QoreString lstr;
     PgsqlPinnedSockets pinned;
@@ -658,7 +671,7 @@ static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
         ds->setQoreEncoding(QCS_DEFAULT);
     }
 
-    QorePGConnection* pc = new QorePGConnection(ds, lstr.c_str(), xsink, std::move(pinned));
+    QorePGConnection* pc = new QorePGConnection(ds, lstr.c_str(), host_values, xsink, std::move(pinned));
 
     if (*xsink) {
         delete pc;

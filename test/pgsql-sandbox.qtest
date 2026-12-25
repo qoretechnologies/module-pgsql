@@ -137,6 +137,15 @@ class PgsqlSandboxTest inherits QUnit::Test {
         return sm;
     }
 
+    #! returns a Program governed by a sandbox that trusts its code with uncontrolled APIs
+    /** Only such code gets libpq's defaults of the process (see pgsql-process-defaults.qtest), and the destination that
+        they give is checked
+    */
+    static Program trusted(SandboxManager sm) {
+        sm.setUncontrolledApiPolicy(True);
+        return sandboxed(sm);
+    }
+
     #! returns a Program governed by the sandbox, which allows raw datasources, with functions that connect and
     #! query
     static Program sandboxed(SandboxManager sm) {
@@ -314,38 +323,47 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
 
     testPgHost() {
         setenv("PGHOST", "203.0.113.1");
-        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(denyTestNet()), dummy()));
+        assertEq("NETWORK-ACCESS-DENIED", query(trusted(denyTestNet()), dummy()));
         # a host given explicitly takes precedence over PGHOST
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(denyTestNet()), dummy({"host": "127.0.0.1",
+        assertEq("DBI:PGSQL:ERROR", query(trusted(denyTestNet()), dummy({"host": "127.0.0.1",
             "port": DefaultPort})));
+        # the variable does not count for other code
+        assertEq("DBI:PGSQL:OPTION-ERROR", query(sandboxed(denyTestNet()), dummy()));
     }
 
     testPgHostAddr() {
         # libpq connects to the address and keeps the host name for TLS: the address is checked, not the name, which
         # cannot be resolved
         setenv("PGHOSTADDR", "203.0.113.1");
-        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(denyTestNet()), dummy({"host": "pg.invalid"})));
+        assertEq("NETWORK-ACCESS-DENIED", query(trusted(denyTestNet()), dummy({"host": "pg.invalid"})));
         setenv("PGHOSTADDR", "127.0.0.1");
         # the name is not resolved: the check passes, and libpq connects to the address
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(denyTestNet()), dummy({"host": "pg.invalid",
+        assertEq("DBI:PGSQL:ERROR", query(trusted(denyTestNet()), dummy({"host": "pg.invalid",
+            "port": DefaultPort})));
+        # the variable does not count for other code
+        setenv("PGHOSTADDR", "203.0.113.1");
+        assertEq("DBI:PGSQL:ERROR", query(sandboxed(denyTestNet()), dummy({"host": "127.0.0.1",
             "port": DefaultPort})));
     }
 
     testPgPort() {
         setenv("PGPORT", "6000");
-        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(onlyPort(DefaultPort)), dummy({"host": "127.0.0.1"})));
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(onlyPort(6000)), dummy({"host": "127.0.0.1"})));
+        assertEq("NETWORK-ACCESS-DENIED", query(trusted(onlyPort(DefaultPort)), dummy({"host": "127.0.0.1"})));
+        assertEq("DBI:PGSQL:ERROR", query(trusted(onlyPort(6000)), dummy({"host": "127.0.0.1"})));
         # a port given explicitly takes precedence over PGPORT
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(onlyPort(DefaultPort)), dummy({"host": "127.0.0.1",
+        assertEq("DBI:PGSQL:ERROR", query(trusted(onlyPort(DefaultPort)), dummy({"host": "127.0.0.1",
             "port": DefaultPort})));
+        # the variable does not count for other code
+        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(onlyPort(6000)), dummy({"host": "127.0.0.1"})));
+        assertEq("DBI:PGSQL:ERROR", query(sandboxed(onlyPort(DefaultPort)), dummy({"host": "127.0.0.1"})));
     }
 
     testEmptyPortElement() {
         # an empty element is the compiled-in port, not the rest of the list or PGPORT
         setenv("PGPORT", ",6000");
-        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(onlyPort(6000)), dummy({"host": "127.0.0.1,127.0.0.1"})));
+        assertEq("NETWORK-ACCESS-DENIED", query(trusted(onlyPort(6000)), dummy({"host": "127.0.0.1,127.0.0.1"})));
         setenv("PGPORT", sprintf("%d,", DefaultPort));
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(onlyPort(DefaultPort)),
+        assertEq("DBI:PGSQL:ERROR", query(trusted(onlyPort(DefaultPort)),
             dummy({"host": "127.0.0.1,127.0.0.1"})));
     }
 
@@ -355,15 +373,17 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
         SandboxManager deny_all();
         deny_all.setNetworkDefaultPolicy(False);
         deny_all.setFilesystemDefaultPolicy(True);
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(deny_all), dummy({"host": "a.invalid,b.invalid"})));
+        assertEq("DBI:PGSQL:ERROR", query(trusted(deny_all), dummy({"host": "a.invalid,b.invalid"})));
         # a hostaddr that is not numeric, which libpq refuses
         setenv("PGHOSTADDR", "localhost");
-        assertEq("DBI:PGSQL:ERROR", query(sandboxed(deny_all), dummy({"host": "a.invalid"})));
+        assertEq("DBI:PGSQL:ERROR", query(trusted(deny_all), dummy({"host": "a.invalid"})));
     }
 
     testService() {
         setenv("PGSERVICE", "qore-test-no-such-service");
-        assertEq("NETWORK-ACCESS-DENIED", query(sandboxed(denyTestNet()), dummy({"host": "127.0.0.1"})));
+        assertEq("NETWORK-ACCESS-DENIED", query(trusted(denyTestNet()), dummy({"host": "127.0.0.1"})));
+        # other code cannot connect, as libpq would read the service file
+        assertEq("DBI:PGSQL:OPTION-ERROR", query(sandboxed(denyTestNet()), dummy({"host": "127.0.0.1"})));
     }
 
     testAbstractSocket() {
@@ -407,16 +427,16 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
         # only the socket the driver must report is denied
         SandboxManager deny_socket = denyTestNet();
         deny_socket.addFilesystemDeniedPath(path);
-        assertEq("FILESYSTEM-ACCESS-DENIED", query(sandboxed(deny_socket), dummy()));
+        assertEq("FILESYSTEM-ACCESS-DENIED", query(trusted(deny_socket), dummy()));
         SandboxManager deny_other = denyTestNet();
         deny_other.addFilesystemDeniedPath(path + "0");
         # the check passes; libpq finds no socket in the directory, or, where the directory does not exist (no
         # PostgreSQL server on this system), the socket cannot be pinned in it
         assertEq(is_dir(dirname(path)) ? "DBI:PGSQL:ERROR" : "DATASOURCE-PATH-ERROR",
-            query(sandboxed(deny_other), dummy()));
+            query(trusted(deny_other), dummy()));
         # a port with white space names the same socket, as in libpq
         setenv("PGPORT", " 1 ");
-        assertEq("FILESYSTEM-ACCESS-DENIED", query(sandboxed(deny_socket), dummy()));
+        assertEq("FILESYSTEM-ACCESS-DENIED", query(trusted(deny_socket), dummy()));
         unsetenv("PGPORT");
 
         hash<auto> c = params() - ("host", "port");
@@ -428,7 +448,9 @@ hash<auto> sub reconnect(hash<auto> c, Queue pids, Queue go) {
             testSkip("the test database cannot be reached by the default UNIX socket: " + ex.err);
         }
         # a UNIX socket connection reports no server address (SQL NULL)
-        assertEq(NULL, query(sandboxed(denyTestNet()), c), "connected by the UNIX socket");
+        assertEq(NULL, query(trusted(denyTestNet()), c), "connected by the UNIX socket");
+        # other code must give the host
+        assertEq("DBI:PGSQL:OPTION-ERROR", query(sandboxed(denyTestNet()), c));
     }
 
     testAllowedTcp() {

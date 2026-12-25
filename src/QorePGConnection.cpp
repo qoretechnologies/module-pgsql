@@ -222,6 +222,8 @@ public:
                 || !join(ports, port_list, xsink)) {
                 return nullptr;
             }
+            // the options have every value that the first attempt was given, also the empty ones, so nothing is
+            // completed from the process here if it was not completed there
             for (const PQconninfoOption* p = options.get(); p->keyword; ++p) {
                 if ((p - options.get()) % 100 == 0 && qore_check_cancel(xsink)) {
                     return nullptr;
@@ -4544,7 +4546,7 @@ void QorePGConnection::addConnectionSecrets() {
     qore_pgsql_redact::sort_secrets(secrets);
 }
 
-QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink *xsink,
+QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_values, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned)
         : ds(d), pinned(std::move(pinned)), pc(nullptr), server_tz(currentTZ()),
             interval_has_day(false),
@@ -4673,6 +4675,11 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
         conninfo.sprintf(" sslrootcert='%s'", cert_esc.c_str());
     }
 
+    // libpq must find nothing to complete from the process
+    if (!host_values && qore_pgsql_defaults::close_conninfo(conninfo, xsink)) {
+        return;
+    }
+
     pc = pgsql_connect_cancellable(conninfo.c_str(), opt_connect_timeout, xsink);
     // the values that libpq used, also from its environment or defaults, are masked in its messages too
     addConnectionSecrets();
@@ -4680,6 +4687,12 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     // Check if connection was interrupted or failed
     if (!pc || PQstatus(pc) != CONNECTION_OK) {
         if (!*xsink) {
+            if (!host_values && pc && PQconnectionNeedsPassword(pc)) {
+                xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the PostgreSQL server asks for a password, and the "
+                    "connection has no 'pass' value, which must be given: the code that configured the connection "
+                    "cannot use the defaults of the process");
+                return;
+            }
             doError(nullptr, xsink, true);
         }
         return;

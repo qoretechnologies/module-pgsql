@@ -79,7 +79,8 @@ if (exists event) {
     In a %Qore version that checks DBI connections against the sandbox, a connection opened by code governed by a
     sandbox is checked against its network and filesystem policy before it is opened.  The driver reports every
     destination that libpq would connect to, completing the connection parameters with libpq's defaults as libpq does
-    (the \c PGHOST, \c PGHOSTADDR and \c PGPORT environment variables and the compiled-in port and socket directory):
+    (the compiled-in port and, for code that can use values of the process, the \c PGHOST, \c PGHOSTADDR and
+    \c PGPORT environment variables and the compiled-in socket directory; see @ref pgsqlprocessvalues):
     - every entry of a multi-host list (\c "host1,host2"), with its port
     - a host by TCP, or the address given with \c PGHOSTADDR instead of the host name
     - a host that is a directory, or no host, as the UNIX socket <tt>.s.PGSQL.&lt;port&gt;</tt> in that directory or in libpq's
@@ -106,6 +107,34 @@ if (exists event) {
 
     Pinning the connection needs libpq 12 or later; with an older libpq, code governed by a sandbox that restricts
     the network or the filesystem cannot open a connection.
+
+    @subsection pgsqlprocessvalues Values of the Process
+
+    libpq completes a connection with values of the process that it runs in: its environment variables (\c PGUSER,
+    \c PGPASSWORD, \c PGHOST and the others), the user's password file, service file and TLS files (client certificate
+    and key, trusted certificates, revocation list), the Kerberos ticket, and the name of the system user.
+
+    A connection gets none of them if any code that configured it (that created the datasource, or set its user
+    name, password, database, host or port) is governed by a sandbox that does not trust it with uncontrolled APIs,
+    or runs with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, or acts for such code. The code that opens the
+    connection does not matter, and neither does the state of the process at that time, so every connection of a
+    pool and every reconnect is made in the same way. For such a connection:
+    - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
+      names the value that is missing, and no connection is made
+    - the password must be given if the server asks for one; otherwise \c DBI:PGSQL:OPTION-ERROR is raised
+    - an empty value is a value that is not given
+    - the port and all other options have libpq's compiled-in defaults; no client certificate is sent, and logins with
+      GSSAPI or SSPI are not made
+    - if the \c PGSERVICE environment variable is set, no such connection can be made, as libpq then reads the service
+      file in every case (\c DBI:PGSQL:OPTION-ERROR)
+
+    libpq sends the values of the \c PGDATESTYLE, \c PGTZ and \c PGGEQO environment variables to the server as
+    settings of every session; no option prevents this.
+
+    All other connections are completed by libpq as before.
+
+    This needs a %Qore version that records the code that configured a datasource
+    (\c _QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS); with an older version, the code that opens the connection decides.
 
     @subsection pgsqlsandboxreconnect Reconnecting
 

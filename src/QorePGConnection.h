@@ -27,6 +27,7 @@
 #include <qore/safe_dslist>
 #include <qore/QoreSandboxManager.h>
 
+#include "PgsqlProcessDefaults.h"
 #include "PgsqlRedact.h"
 
 #include <atomic>
@@ -632,7 +633,7 @@ protected:
     bool abort_pending = false;
 
 public:
-    DLLLOCAL QorePGConnection(Datasource* d, const char *str, ExceptionSink *xsink,
+    DLLLOCAL QorePGConnection(Datasource* d, const char *str, bool host_values, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned = PgsqlPinnedSockets());
     DLLLOCAL ~QorePGConnection();
 

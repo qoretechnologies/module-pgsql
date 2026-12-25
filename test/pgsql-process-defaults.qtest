@@ -1,0 +1,631 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+%modern
+%requires QUnit
+%requires FsUtil
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/process-defaults"
+%requires pgsql
+%requires DatasourceMaker
+
+%exec-class PgsqlProcessDefaultsTest
+
+#! an invented certificate and its key, for the listener and for the user
+const Certificate = "-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUAu1zynVxhepNfM6VDPL8Gfkx+owwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTcGxhbnRlZC1jZXJ0aWZpY2F0ZTAgFw0yNjEyMjUwOTI1MjFa
+GA8yMTI2MTIwMTA5MjUyMVowHjEcMBoGA1UEAwwTcGxhbnRlZC1jZXJ0aWZpY2F0
+ZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNkkJPIRcbnx8Z01JYeFD7ZSviov
+5pOWB0zY7fSuIK+zAzx10hSOzmC1VjGaFtkBoQn0/dyp5rxBr7K5meHRDSSjUzBR
+MB0GA1UdDgQWBBSnxEBgk5MB31fx1V4lGvAz+1tYMzAfBgNVHSMEGDAWgBSnxEBg
+k5MB31fx1V4lGvAz+1tYMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCIQCZ71Uv+8hLq42sEcdZG5X88zkOGdrI5ztRJS3eupuROQIgVGuGzLvxk+Gw
+GOolHUgeDIcQNv4+Xb2KFVLWP7sHFtY=
+-----END CERTIFICATE-----
+";
+const PrivateKey = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAcntPFDeg9BulHbT
+39fXnhkU03kRzRxKo5pOXoGJb3ehRANCAATZJCTyEXG58fGdNSWHhQ+2Ur4qL+aT
+lgdM2O30riCvswM8ddIUjs5gtVYxmhbZAaEJ9P3cqea8Qa+yuZnh0Q0k
+-----END PRIVATE KEY-----
+";
+
+#! What a login sent to the listener
+hashdecl LoginInfo {
+    #! the number of connections
+    int connections = 0;
+    #! the parameters of the last startup message
+    *hash<string, string> params;
+    #! the password sent, if any
+    *string password;
+    #! true if the client asked for TLS
+    bool tls = False;
+    #! true if the client sent a certificate
+    bool certificate = False;
+    #! true if the client asked for GSSAPI encryption
+    bool gss = False;
+}
+
+#! A listener on the loopback interface that speaks the start of the PostgreSQL protocol
+/** It records what the client library sends, and refuses every login after it has asked for the password.
+*/
+class LoginListener {
+    public {
+        #! the port of the listener
+        int port;
+        #! the authentication request: 3 = clear text password, 7 = GSSAPI
+        int auth = 3;
+        #! true if the listener offers TLS and asks for a certificate
+        bool tls = False;
+    }
+
+    private {
+        Socket sock();
+        Counter running(1);
+        Mutex m();
+        hash<LoginInfo> info();
+        bool stopped = False;
+    }
+
+    constructor(string address = "127.0.0.1", int port = 0) {
+        sock.bindINET(address, port, True);
+        self.port = sock.getSocketInfo().port;
+        sock.listen();
+        background run();
+    }
+
+    #! ends the listener
+    stop() {
+        stopped = True;
+        # wakes the accept
+        try {
+            Socket s();
+            s.connectINET("127.0.0.1", port, 5s);
+        } catch () {
+        }
+        running.waitForZero();
+        sock.close();
+    }
+
+    #! returns what was recorded since the last call
+    hash<LoginInfo> take() {
+        AutoLock al(m);
+        hash<LoginInfo> rv = info;
+        info = <LoginInfo>{};
+        return rv;
+    }
+
+    private run() {
+        on_exit running.dec();
+        while (!stopped) {
+            Socket client = sock.accept();
+            if (stopped) {
+                break;
+            }
+            try {
+                serve(client);
+            } catch (hash<ExceptionInfo> ex) {
+                # the client ended the connection
+            }
+        }
+    }
+
+    private serve(Socket client) {
+        {
+            AutoLock al(m);
+            ++info.connections;
+        }
+        while (True) {
+            int len = client.recvi4(10s);
+            int code = client.recvi4(10s);
+            if (code == 80877103 || code == 80877104) {
+                {
+                    AutoLock al(m);
+                    if (code == 80877103) {
+                        info.tls = True;
+                    } else {
+                        info.gss = True;
+                    }
+                }
+                if (tls && code == 80877103) {
+                    client.send("S");
+                    client.setCertificate(new SSLCertificate(Certificate));
+                    client.setPrivateKey(new SSLPrivateKey(PrivateKey));
+                    client.setSslVerifyMode(SSL_VERIFY_PEER);
+                    client.acceptAllCertificates(True);
+                    client.captureRemoteCertificates(True);
+                    client.upgradeServerToSSL(10s);
+                    AutoLock al(m);
+                    info.certificate = exists client.getRemoteCertificate();
+                } else {
+                    client.send("N");
+                }
+                continue;
+            }
+            list<string> l = client.recvBinary(len - 8, 10s).toString("utf-8").split("\0");
+            hash<string, string> params;
+            for (int i = 0; i + 1 < l.size() && l[i] != ""; i += 2) {
+                params{l[i]} = l[i + 1];
+            }
+            AutoLock al(m);
+            info.params = params;
+            break;
+        }
+        client.send("R");
+        client.sendi4(8);
+        client.sendi4(auth);
+        if (client.recvi1(10s) == 112) {
+            string pass = client.recvBinary(client.recvi4(10s) - 4, 10s).toString("utf-8");
+            AutoLock al(m);
+            info.password = trim(pass, "\0");
+        }
+        string err = "SFATAL\0C28P01\0Mlogin refused by the listener\0\0";
+        client.send("E");
+        client.sendi4(err.size() + 4);
+        client.send(err);
+        client.shutdown();
+    }
+}
+
+#! Whose values a connection of the pgsql driver gets
+/** The client library completes a connection with values of the process: environment variables, the files of the user
+    (password, service, certificate), the Kerberos ticket and the name of the user.  A connection that code in a
+    sandbox, or code that may not read external information or files, has configured gets none of them.
+
+    All names and values are invented, and every connection is made to a listener of the test.
+*/
+class PgsqlProcessDefaultsTest inherits QUnit::Test {
+    private {
+        #! a prefix that only values of the process have
+        const Mark = "planted";
+
+        #! text values of the environment that are seen in the startup message
+        const Shown = {
+            "PGOPTIONS": "-c geqo=off",
+            "PGAPPNAME": Mark + "-app",
+            "PGCLIENTENCODING": "LATIN1",
+        };
+
+        #! variables of options whose value is checked by the client library: a wrong one ends the connection
+        const Checked = {
+            "PGHOSTADDR": "hostaddr",
+            "PGCHANNELBINDING": "channel_binding",
+            "PGSSLMODE": "sslmode",
+            "PGSSLNEGOTIATION": "sslnegotiation",
+            "PGSSLCERTMODE": "sslcertmode",
+            "PGREQUIREAUTH": "require_auth",
+            "PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version",
+            "PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version",
+            "PGGSSENCMODE": "gssencmode",
+            "PGTARGETSESSIONATTRS": "target_session_attrs",
+            "PGLOADBALANCEHOSTS": "load_balance_hosts",
+            "PGMINPROTOCOLVERSION": "min_protocol_version",
+            "PGMAXPROTOCOLVERSION": "max_protocol_version",
+        };
+
+        #! the variables that name a place or a login
+        const Others = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGPASSFILE", "PGSERVICE",
+            "PGSERVICEFILE", "PGSYSCONFDIR", "PGSSLCERT", "PGSSLKEY", "PGSSLROOTCERT", "PGSSLCRL", "PGSSLCRLDIR",
+            "PGREQUIREPEER", "PGKRBSRVNAME", "PGGSSLIB", "PGGSSDELEGATION", "PGCONNECT_TIMEOUT", "PGSSLCOMPRESSION",
+            "PGSSLSNI", "HOME");
+
+        LoginListener listener;
+        TmpDir dir();
+    }
+
+    constructor() : Test("pgsql values of the process", "1.0", \ARGV) {
+        addTestCase("password", \testPassword());
+        addTestCase("password file", \testPasswordFile());
+        addTestCase("user, database, host and port", \testRequired());
+        addTestCase("service file", \testService());
+        addTestCase("certificate", \testCertificate());
+        addTestCase("session options", \testShown());
+        addTestCase("connection options", \testChecked());
+        addTestCase("Kerberos", \testKerberos());
+        addTestCase("empty values", \testEmpty());
+        addTestCase("the code that configured the connection decides", \testDecision());
+        addTestCase("pools and reconnects", \testPool());
+        addTestCase("a host that does not answer", \testTimeout());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        listener = new LoginListener();
+    }
+
+    globalTearDown() {
+        listener.stop();
+    }
+
+    setUp() {
+        clear();
+        listener.take();
+    }
+
+    tearDown() {
+        clear();
+        listener.auth = 3;
+        listener.tls = False;
+    }
+
+    private clear() {
+        foreach string var in (keys Shown + keys Checked + Others) {
+            unsetenv(var);
+        }
+        # no file of the user who runs the test is read
+        setenv("HOME", dir.path);
+    }
+
+    #! code that opens a connection and returns the error
+    const Code = "%modern
+%requires pgsql
+hash<string, string> sub open(hash<auto> config) {
+    try {
+        Datasource ds(config);
+        ds.open();
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+Datasource sub change(Datasource ds) {
+    ds.setUserName(\"own-user\");
+    return ds;
+}
+Datasource sub configure(hash<auto> config) {
+    return new Datasource(config);
+}
+hash<string, string> sub use(Datasource ds) {
+    try {
+        ds.open();
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+";
+
+    #! returns a Program with the restrictions of a kind of code
+    static Program getProgram(string kind) {
+        Program p(kind == "restricted" ? PO_NEW_STYLE | PO_NO_EXTERNAL_INFO : PO_NEW_STYLE);
+        if (kind == "sandboxed") {
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            sm.setRawDatasourcePolicy(True);
+            p.setSandboxManager(sm);
+        }
+        p.parse(Code, kind);
+        return p;
+    }
+
+    #! the configuration of a complete connection to the listener
+    private hash<auto> config(*hash<auto> more) {
+        return {"type": "pgsql", "user": "own-user", "pass": "own-pass", "db": "own-db", "host": "127.0.0.1",
+            "port": listener.port} + more;
+    }
+
+    #! opens a connection in each kind of closed code
+    private closed(string label, hash<auto> config, code check) {
+        foreach string kind in ("sandboxed", "restricted") {
+            listener.take();
+            hash<string, string> ex = getProgram(kind).callFunction("open", config);
+            assertEq(-1, (ex.err + ex.desc).find(Mark), label + ", " + kind + ": no value of the process");
+            check(label + ", " + kind + ": ", ex, listener.take());
+        }
+    }
+
+    #! opens a connection in code without restrictions
+    private hash<LoginInfo> open(hash<auto> config) {
+        listener.take();
+        getProgram("host").callFunction("open", config);
+        return listener.take();
+    }
+
+    private checkNoPassword(string label, hash<string, string> ex, hash<LoginInfo> info) {
+        assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+        assertRegex("'pass'", ex.desc, label);
+        # the server was asked, and got no password
+        assertGt(0, info.connections, label);
+        assertNothing(info.password, label);
+    }
+
+    testPassword() {
+        setenv("PGPASSWORD", Mark + "-password");
+        hash<auto> c = config() - "pass";
+        assertEq(Mark + "-password", open(c).password);
+        closed("no password", c, \checkNoPassword());
+        closed("own password", config(), sub (string label, hash<string, string> ex, hash<LoginInfo> info) {
+            assertEq("own-pass", info.password, label);
+            assertRegex("login refused by the listener", ex.desc, label);
+        });
+    }
+
+    testPasswordFile() {
+        string file = dir.path + "/passwords";
+        foreach string path in (file, dir.path + "/.pgpass") {
+            File f();
+            f.open2(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("*:*:*:*:" + Mark + "-in-file\n");
+        }
+        on_exit unlink(dir.path + "/.pgpass");
+        hash<auto> c = config() - "pass";
+        # the file in the home directory
+        assertEq(Mark + "-in-file", open(c).password);
+        closed("file in the home directory", c, \checkNoPassword());
+        unlink(dir.path + "/.pgpass");
+        setenv("PGPASSFILE", file);
+        assertEq(Mark + "-in-file", open(c).password);
+        closed("PGPASSFILE", c, \checkNoPassword());
+    }
+
+    testRequired() {
+        hash<string, string> vars = {
+            "user": "PGUSER",
+            "db": "PGDATABASE",
+            "host": "PGHOST",
+        };
+        setenv("PGUSER", Mark + "-user");
+        setenv("PGDATABASE", Mark + "-db");
+        setenv("PGHOST", "127.0.0.1");
+        hash<LoginInfo> info = open(config() - ("user", "db", "host"));
+        assertEq(Mark + "-user", info.params.user);
+        assertEq(Mark + "-db", info.params.database);
+        foreach string opt in (keys vars) {
+            code check = sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+                assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+                assertRegex("no '" + opt + "' value", ex.desc, label);
+                assertEq(0, i.connections, label);
+            };
+            closed("no " + opt, config() - opt, check);
+            # the name of the system user is not used either
+            unsetenv(vars{opt});
+            closed("no " + opt + " and no variable", config() - opt, check);
+        }
+        # the port has a compiled-in value, which is not a value of the process: the connection is not made, as the
+        # sandbox refuses it
+        setenv("PGPORT", string(listener.port));
+        assertEq(1, open(config() - "port").connections);
+        SandboxManager sm();
+        sm.setRawDatasourcePolicy(True);
+        sm.setNetworkDefaultPolicy(False);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse(Code, "no-network");
+        hash<string, string> ex = p.callFunction("open", config() - "port");
+        assertEq("NETWORK-ACCESS-DENIED", ex.err, ex.desc);
+        assertEq(-1, ex.desc.find(string(listener.port)), ex.desc);
+        assertEq(0, listener.take().connections);
+    }
+
+    testService() {
+        string text = sprintf("[%s-service]\nuser=%s-user\npassword=%s-password\nport=%d\n", Mark, Mark, Mark,
+            listener.port);
+        File f();
+        f.open2(dir.path + "/.pg_service.conf", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        f.write(text);
+        f.close();
+        on_exit unlink(dir.path + "/.pg_service.conf");
+        setenv("PGSERVICE", Mark + "-service");
+        hash<LoginInfo> info = open(config() - ("user", "pass"));
+        assertEq(Mark + "-user", info.params.user);
+        assertEq(Mark + "-password", info.password);
+        # no option keeps the client library from reading the service
+        closed("service", config(), sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+            assertRegex("PGSERVICE", ex.desc, label);
+            assertEq(0, i.connections, label);
+        });
+    }
+
+    testCertificate() {
+        listener.tls = True;
+        string home = dir.path + "/.postgresql";
+        mkdir(home, 0700);
+        hash<string, string> files = {
+            "postgresql.crt": Certificate,
+            "postgresql.key": PrivateKey,
+        };
+        on_exit {
+            map unlink(home + "/" + $1), (keys files) + "root.crt";
+            rmdir(home);
+        }
+        foreach hash<auto> i in (files.pairIterator()) {
+            File f();
+            f.open2(home + "/" + i.key, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(i.value);
+        }
+        code check = sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            assertTrue(i.tls, label);
+            assertFalse(i.certificate, label);
+            assertEq("own-pass", i.password, label + ex.desc);
+        };
+        # the files in the home directory
+        assertTrue(open(config()).certificate);
+        closed("certificate in the home directory", config(), check);
+        # the files that the environment names
+        rename(home + "/postgresql.crt", home + "/root.crt");
+        assertFalse(open(config()).certificate);
+        setenv("PGSSLCERT", home + "/root.crt");
+        setenv("PGSSLKEY", home + "/postgresql.key");
+        assertTrue(open(config()).certificate);
+        closed("PGSSLCERT", config(), check);
+        unsetenv("PGSSLCERT");
+        unsetenv("PGSSLKEY");
+        # a file with trusted certificates makes the client verify the server
+        File f();
+        f.open2(home + "/root.crt", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        f.write("no certificate\n");
+        f.close();
+        assertRegex("root certificate", getProgram("host").callFunction("open", config()).desc);
+        closed("trusted certificates in the home directory", config(), sub (string label, hash<string, string> ex,
+                hash<LoginInfo> i) {
+            assertEq(-1, ex.desc.find("root certificate"), label + ex.desc);
+            check(label, ex, i);
+        });
+    }
+
+    testShown() {
+        map setenv($1.key, $1.value), Shown.pairIterator();
+        # the driver gives a name of its own to the session if the option is not given
+        hash<auto> c = config({"options": {"application-name": ""}});
+        *hash<string, string> params = open(c).params;
+        assertEq(Shown.PGOPTIONS, params.options);
+        assertEq(Shown.PGCLIENTENCODING, params.client_encoding);
+        assertEq(Shown.PGAPPNAME, params.application_name);
+        closed("session options", c, sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            assertEq(1, i.connections, label);
+            assertEq("own-user", i.params.user, label);
+            assertEq("own-db", i.params.database, label);
+            foreach string key in (("options", "client_encoding", "application_name")) {
+                assertNothing(i.params{key}, label + key);
+            }
+        });
+    }
+
+    testChecked() {
+        foreach hash<auto> var in (Checked.pairIterator()) {
+            setenv(var.key, Mark);
+            # an older client library does not have every option
+            int connections = open(config()).connections;
+            closed(var.key, config(), sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+                assertEq("own-pass", i.password, label + ex.desc);
+                assertFalse(i.gss, label);
+            });
+            unsetenv(var.key);
+            if (var.key == "PGHOSTADDR" || var.key == "PGSSLMODE") {
+                assertEq(0, connections, var.key);
+            }
+        }
+    }
+
+    testKerberos() {
+        listener.auth = 7;
+        closed("ticket", config(), sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            assertGt(0, i.connections, label);
+            assertRegex("auth", ex.desc, label);
+            assertRegex("GSS", ex.desc, label);
+        });
+    }
+
+    #! an empty value is a value that is not given
+    testEmpty() {
+        setenv("PGPASSWORD", Mark + "-password");
+        setenv("PGUSER", Mark + "-user");
+        closed("empty password", config({"pass": ""}), \checkNoPassword());
+        closed("empty user", config({"user": ""}), sub (string label, hash<string, string> ex,
+                hash<LoginInfo> i) {
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+            assertEq(0, i.connections, label);
+        });
+    }
+
+    testDecision() {
+        setenv("PGPASSWORD", Mark + "-password");
+        hash<auto> c = config() - "pass";
+        Program host = getProgram("host");
+        foreach string kind in ("sandboxed", "restricted") {
+            Program p = getProgram(kind);
+            # code without restrictions opens the connection that the other code configured
+            Datasource ds = p.callFunction("configure", c);
+            hash<string, string> ex = host.callFunction("use", ds);
+            checkNoPassword("opened by the host, " + kind + ": ", ex, listener.take());
+            # a value that the other code set in a connection of the host
+            ds = host.callFunction("configure", c);
+            p.callFunction("change", ds);
+            ex = host.callFunction("use", ds);
+            checkNoPassword("changed, " + kind + ": ", ex, listener.take());
+        }
+        # code that may read external information, but no files
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        p.parse(Code, "no-files");
+        checkNoPassword("no files: ", host.callFunction("use", p.callFunction("configure", c)), listener.take());
+        # a library module acts for the code that calls it
+        p = new Program(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
+        p.parse("%modern
+%requires pgsql
+%requires DatasourceMaker
+Datasource sub configure(hash<auto> config) {
+    return make_datasource(config);
+}
+", "module");
+        checkNoPassword("module: ", host.callFunction("use", p.callFunction("configure", c)), listener.take());
+        host.callFunction("use", make_datasource(c));
+        assertEq(Mark + "-password", listener.take().password);
+        # a connection that the host configured is the host's, also when the other code opens it
+        Datasource ds = host.callFunction("configure", c);
+        getProgram("restricted").callFunction("use", ds);
+        assertEq(Mark + "-password", listener.take().password);
+    }
+
+    #! the driver starts again with the other hosts after a time limit
+    testTimeout() {
+        # accepts connections in the system and never answers
+        Socket silent();
+        silent.bindINET("127.0.0.2", listener.port, True);
+        silent.listen();
+        on_exit silent.close();
+        map setenv($1.key, $1.value), Shown.pairIterator();
+        setenv("PGPASSWORD", Mark + "-password");
+        setenv("PGSSLMODE", "allow");
+        hash<auto> c = config({"host": "127.0.0.2,127.0.0.1",
+            "options": {"connect-timeout": 1, "application-name": ""}}) - "pass";
+        hash<LoginInfo> info = open(c);
+        assertEq(Mark + "-password", info.password);
+        assertEq(Shown.PGOPTIONS, info.params.options);
+        closed("second host", c, sub (string label, hash<string, string> ex, hash<LoginInfo> i) {
+            checkNoPassword(label, ex, i);
+            assertEq("own-user", i.params.user, label);
+            assertNothing(i.params.options, label);
+            assertNothing(i.params.application_name, label);
+        });
+    }
+
+    testPool() {
+        hash<auto> c = config() - "pass";
+        string code = "%modern
+%requires pgsql
+hash<string, string> sub pool(hash<auto> config) {
+    try {
+        DatasourcePool dsp(config + {\"options\": config.options + {\"min\": 1, \"max\": 2}});
+        dsp.exec(\"select 1\");
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+";
+        setenv("PGPASSWORD", Mark + "-password");
+        foreach string kind in ("sandboxed", "restricted") {
+            Program p = getProgram(kind);
+            Datasource ds = p.callFunction("configure", c);
+            # two attempts; the environment changes between them
+            foreach string value in (Mark + "-password", Mark + "-other") {
+                setenv("PGPASSWORD", value);
+                listener.take();
+                checkNoPassword(kind + ": ", p.callFunction("use", ds), listener.take());
+            }
+        }
+        Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
+        p.parse(code, "pool");
+        listener.take();
+        hash<string, string> ex = p.callFunction("pool", c);
+        checkNoPassword("pool: ", ex, listener.take());
+        # a notification listener has a connection of its own
+        p = new Program(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO);
+        p.parse("%modern
+%requires pgsql
+hash<string, string> sub wait(string connstr) {
+    try {
+        new PgsqlNotificationListener(connstr, \"channel\");
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+", "listener");
+        ex = p.callFunction("wait", sprintf("pgsql:own-user@own-db%%127.0.0.1:%d", listener.port));
+        checkNoPassword("listener: ", ex, listener.take());
+    }
+}
