@@ -120,8 +120,11 @@ if (exists event) {
     database, host or port, or an option that chooses the connection target (\c "sslmode", \c "sslrootcert" or
     \c "no-process-defaults"). A sandbox that permits uncontrolled APIs counts only if the code also may not read
     external information or files (\c PO_NO_EXTERNAL_INFO, \c PO_NO_FILESYSTEM); these parse options without a sandbox
-    do not change anything. The code that opens the connection does not matter, so every connection of a pool and every
-    reconnect is made in the same way. For such a connection:
+    do not change anything. Trusted code that configured it inside \c SandboxManager::callWithSystemPolicy() or in a
+    \c SandboxManager::createSystemPolicyCall() capability for a caller in a sandbox acts as the system and does not
+    count; it sets the \c "no-process-defaults" option if the connection must not get these values. The code that
+    opens the connection does not matter, so every connection of a pool and every reconnect is made in the same way.
+    For such a connection:
     - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
       names the value that is missing, and no connection is made
     - the password must be given if the server asks for one; otherwise \c DBI:PGSQL:OPTION-ERROR is raised

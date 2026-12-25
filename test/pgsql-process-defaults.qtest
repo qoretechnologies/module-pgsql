@@ -309,6 +309,7 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("Kerberos", \testKerberos());
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
+        addTestCase("trusted code that acts as the system for sandboxed code", \testSystemPolicy());
         addTestCase("parse options without a sandbox", \testParseOptions());
         addTestCase("option", \testOption());
         addTestCase("texts of the option", \testOptionText());
@@ -1023,6 +1024,54 @@ Datasource sub configure(hash<auto> config) {
         Datasource ds = host.callFunction("configure", c);
         getProgram("restricted").callFunction("use", ds);
         assertEq(Mark + "-password", listener.take().password);
+    }
+
+    #! trusted code in a system-policy call for a sandboxed caller is not limited; code with the caller's sandbox can be
+    testSystemPolicy() {
+        setenv("PGUSER", Mark + "-user");
+        setenv("PGPASSWORD", Mark + "-password");
+        hash<auto> c = config() - ("user", "pass");
+        Program host = getProgram("host");
+        # created before any sandboxed code is served
+        code create = Datasource sub () { return new Datasource(c); };
+        hash<string, code> ways = {
+            "system-policy call": auto sub () { return SandboxManager::callWithSystemPolicy(create); },
+            "system-policy capability": SandboxManager::createSystemPolicyCall(create),
+        };
+        foreach string kind in ("sandboxed", "restricted") {
+            Program p = getProgram(kind);
+            foreach hash<auto> i in (ways.pairIterator()) {
+                string label = i.key + ", " + kind;
+                host.callFunction("use", p.callFunction("call", i.value));
+                hash<LoginInfo> info = listener.take();
+                assertEq(Mark + "-user", info.params.user, label);
+                assertEq(Mark + "-password", info.password, label);
+            }
+
+            # code that is created while the sandboxed caller is served has the caller's sandbox
+            Datasource ds = p.callFunction("call", auto sub () {
+                return SandboxManager::callWithSystemPolicy(Datasource sub () { return new Datasource(c); });
+            });
+            hash<string, string> ex = host.callFunction("use", ds);
+            hash<LoginInfo> info = listener.take();
+            if (Sandboxes{kind}) {
+                # a sandbox that permits uncontrolled APIs limits only code that is restricted itself, and this code of
+                # the host is not
+                assertEq(Mark + "-user", info.params.user, kind + ": code with the caller's sandbox");
+                assertEq(Mark + "-password", info.password, kind + ": code with the caller's sandbox");
+            } else {
+                assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, kind + ": code with the caller's sandbox: " + ex.desc);
+                assertRegex("no 'user' value", ex.desc, kind);
+                assertEq(0, info.connections, kind);
+            }
+        }
+
+        # the option applies to such a connection too
+        create = Datasource sub () {
+            return new Datasource(c + {"user": "own-user", "options": {"no-process-defaults": True}});
+        };
+        checkNoPassword("system-policy call, option: ", host.callFunction("use", getProgram("sandboxed").callFunction(
+            "call", auto sub () { return SandboxManager::callWithSystemPolicy(create); })), listener.take());
     }
 
     #! parse options without a sandbox change nothing, and neither does a sandbox that permits uncontrolled APIs
