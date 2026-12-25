@@ -101,6 +101,12 @@ class PgsqlConnectionForwarder {
         while (True) {
             Socket client = listener.accept();
             if (stopping) {
+                # stop() closes its connection: closing this end first can make its connect() fail
+                try {
+                    client.recvBinary(1, 30s);
+                } catch (hash<ExceptionInfo> ex) {
+                    # the connection was closed
+                }
                 client.close();
                 break;
             }
