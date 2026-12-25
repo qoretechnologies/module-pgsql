@@ -118,6 +118,17 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         assertTrue(res.t, "pg_terminate_backend terminated the backend");
     }
 
+    #! returns True if Qore knows that the server commits statements outside a transaction (qore#9797)
+    private bool hasServerAutocommit() {
+        try {
+            Program p(PO_NEW_STYLE);
+            p.parse("int sub f() { return DBI_CAP_SERVER_AUTOCOMMIT; }", "check");
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
     autoStatementTest() {
         Datasource ds(ds_opts);
         on_exit ds.close();
@@ -129,7 +140,12 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         assertTrue(stmt.next());
         int pid = stmt.fetchRow().pid;
         stmt.close();
-        assertFalse(ds.inTransaction());
+        if (hasServerAutocommit()) {
+            assertFalse(ds.inTransaction());
+        } else {
+            # older Qore keeps a transaction open for a statement also in autocommit mode
+            ds.rollback();
+        }
         terminateBackend(pid);
         assertNeq(pid, ds.selectRow("select pg_backend_pid() as pid").pid);
         assertEq(2, ds.selectRow("select 2 as n").n);
