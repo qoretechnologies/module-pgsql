@@ -4591,6 +4591,7 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
                 }
                 opt_tcp_user_timeout_set = true;
             }
+            opt_no_process_defaults = opths->getKeyValue(PGSQL_OPT_NO_PROCESS_DEFAULTS).getAsBool();
             v = opths->getKeyValue(PGSQL_OPT_APPLICATION_NAME);
             if (!v.isNothing()) {
                 QoreStringValueHelper str(v);
@@ -4689,8 +4690,8 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
         if (!*xsink) {
             if (!host_values && pc && PQconnectionNeedsPassword(pc)) {
                 xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the PostgreSQL server asks for a password, and the "
-                    "connection has no 'pass' value, which must be given: the code that configured the connection "
-                    "cannot use the defaults of the process");
+                    "connection has no 'pass' value, which must be given, as the connection cannot use the defaults "
+                    "of the process");
                 return;
             }
             doError(nullptr, xsink, true);

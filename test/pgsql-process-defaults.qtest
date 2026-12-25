@@ -272,6 +272,8 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("Kerberos", \testKerberos());
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
+        addTestCase("option", \testOption());
+        addTestCase("snapshots", \testSnapshot());
         addTestCase("pools and reconnects", \testPool());
         addTestCase("a host that does not answer", \testTimeout());
         set_return_value(main());
@@ -316,6 +318,27 @@ hash<string, string> sub open(hash<auto> config) {
     } catch (hash<ExceptionInfo> ex) {
         return {\"err\": ex.err, \"desc\": ex.desc};
     }
+}
+hash<string, string> sub open_string(string config) {
+    try {
+        Datasource ds(config);
+        ds.open();
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+hash<string, string> sub pool(hash<auto> config) {
+    try {
+        DatasourcePool dsp(config + {\"options\": config.options + {\"min\": 1, \"max\": 2}});
+        dsp.exec(\"select 1\");
+        return {\"err\": \"NONE\", \"desc\": \"\"};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+auto sub call(code c) {
+    return c();
 }
 Datasource sub change(Datasource ds) {
     ds.setUserName(\"own-user\");
@@ -817,6 +840,93 @@ Datasource sub configure(hash<auto> config) {
         Datasource ds = host.callFunction("configure", c);
         getProgram("restricted").callFunction("use", ds);
         assertEq(Mark + "-password", listener.take().password);
+    }
+
+    #! the option has the same effect for code without restrictions
+    testOption() {
+        assertTrue(exists dbi_get_driver_options("pgsql")."no-process-defaults");
+        setenv("PGPASSWORD", Mark + "-password");
+        setenv("PGUSER", Mark + "-user");
+        Program host = getProgram("host");
+        hash<auto> c = config() - "pass";
+        foreach auto value in ((True, 1, "1", "true")) {
+            string label = sprintf("%y: ", value);
+            hash<auto> own = c + {"options": {"no-process-defaults": value}};
+            checkNoPassword(label, host.callFunction("open", own), listener.take());
+            hash<string, string> ex = host.callFunction("open", own - "user");
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, label + ex.desc);
+            assertRegex("no 'user' value", ex.desc, label);
+            assertEq(0, listener.take().connections, label);
+            host.callFunction("open", own + {"pass": "own-pass"});
+            assertEq("own-pass", listener.take().password, label);
+        }
+        string str = sprintf("pgsql:own-user@own-db%%127.0.0.1:%d", listener.port);
+        checkNoPassword("string: ", host.callFunction("open_string", str + "{no-process-defaults}"), listener.take());
+        host.callFunction("open_string", str);
+        assertEq(Mark + "-password", listener.take().password);
+        # a pool, a copy, a connection made from the configuration of another one, and a second attempt
+        hash<auto> own = c + {"options": {"no-process-defaults": True}};
+        checkNoPassword("pool: ", host.callFunction("pool", own), listener.take());
+        Datasource orig = host.callFunction("configure", own);
+        assertEq(True, orig.getConfigHash().options."no-process-defaults");
+        assertRegex("no-process-defaults", orig.getConfigString());
+        foreach Datasource copied in ((orig, orig.copy(), host.callFunction("configure", orig.getConfigHash()))) {
+            foreach string attempt in ("first", "second") {
+                checkNoPassword("copies, " + attempt + ": ", host.callFunction("use", copied), listener.take());
+            }
+        }
+        # set later
+        Datasource ds = host.callFunction("configure", c);
+        ds.setOption("no-process-defaults", True);
+        checkNoPassword("set: ", host.callFunction("use", ds), listener.take());
+        # it cannot give a value of the process to code that may not have it
+        foreach auto value in ((False, 0, "0")) {
+            hash<auto> open = c + {"options": {"no-process-defaults": value}};
+            closed(sprintf("%y", value), open, \checkNoPassword());
+            host.callFunction("open", open);
+            assertEq(Mark + "-password", listener.take().password, sprintf("%y", value));
+        }
+    }
+
+    #! a connection that the host makes from its snapshot for other code
+    testSnapshot() {
+        setenv("PGPASSWORD", Mark + "-password");
+        hash<auto> c = config() - "pass";
+        DatasourceCreatorProof proof();
+        code create = Datasource sub () {
+            return new Datasource(proof.newSnapshot(c));
+        };
+        Program host = getProgram("host");
+        host.callFunction("use", create());
+        assertEq(Mark + "-password", listener.take().password);
+        code pool = nothing sub () {
+            DatasourcePool dsp(proof.newSnapshot(c + {"options": c.options + {"min": 1, "max": 2}}));
+            dsp.exec("select 1");
+        };
+        code open_pool = hash<string, string> sub (string kind) {
+            try {
+                getProgram(kind).callFunction("call", pool);
+            } catch (hash<ExceptionInfo> ex) {
+                return {"err": ex.err, "desc": ex.desc};
+            }
+            return {"err": "NONE", "desc": ""};
+        };
+        # the sandbox of the code that is served counts, also when the host opens the connection
+        Datasource ds = getProgram("sandboxed").callFunction("call", create);
+        checkNoPassword("sandboxed: ", host.callFunction("use", ds), listener.take());
+        checkNoPassword("sandboxed, pool: ", open_pool("sandboxed"), listener.take());
+        # without a sandbox the domains are those of the code that made the snapshot
+        host.callFunction("use", getProgram("restricted").callFunction("call", create));
+        assertEq(Mark + "-password", listener.take().password);
+        open_pool("restricted");
+        assertEq(Mark + "-password", listener.take().password);
+        # with the option it does not matter for whom the connection is made
+        c.options = {"no-process-defaults": True};
+        foreach string kind in ("host", "sandboxed", "restricted") {
+            ds = getProgram(kind).callFunction("call", create);
+            checkNoPassword("option, " + kind + ": ", host.callFunction("use", ds), listener.take());
+            checkNoPassword("option, pool, " + kind + ": ", open_pool(kind), listener.take());
+        }
     }
 
     #! the driver starts again with the other hosts after a time limit

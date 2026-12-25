@@ -969,6 +969,10 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
 #endif
     register_plain_option(PGSQL_OPT_SSLMODE, "TLS connection mode (libpq sslmode): 'disable', 'allow', 'prefer', 'require', 'verify-ca', or 'verify-full'; unset by default (libpq default / PGSSLMODE applies); when set, overrides PGSSLMODE and service-file settings", stringTypeInfo, tls_opt_flags);
     register_plain_option(PGSQL_OPT_SSLROOTCERT, "path to a file of trusted CA certificates for verifying the server certificate (libpq sslrootcert, or 'system' with libpq 16+); unset by default; subject to the filesystem restrictions and sandbox policy of the code that sets the option", stringTypeInfo, tls_opt_flags);
+    register_plain_option(PGSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the connection uses only the values given in the "
+        "datasource, and none that libpq takes from the process, such as environment variables, the password file or the "
+        "name of the system user (default: False; always the case for a connection that code in a sandbox configured)",
+        boolTypeInfo);
 
     DBID_PGSQL = DBI.registerDriver("pgsql", methods, pgsql_caps);
 }

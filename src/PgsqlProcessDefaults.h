@@ -54,11 +54,15 @@
     only make a connection stricter is used, see ProcessRequirements.
 
     The code that configured the connection decides, not the code that opens it, so all connections of a pool and
-    every reconnect are made in the same way.
+    every reconnect are made in the same way.  Code that opens connections with the values of somebody else sets the
+    NoProcessDefaults option for the same effect.
 */
 namespace qore_pgsql_defaults {
 //! a path that cannot exist: libpq looks for a file in the user's home directory if an option is empty
 constexpr const char* NoFile = "/dev/null/none";
+
+//! the datasource option for a connection that takes no value from the process, whoever configured it
+constexpr const char* NoProcessDefaults = "no-process-defaults";
 
 using OptionsHolder = std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>;
 
@@ -69,6 +73,13 @@ using OptionsHolder = std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree
 */
 static inline int check_chooser(const Datasource* ds, bool& host_values, ExceptionSink* xsink) {
     host_values = false;
+    {
+        // the code that configured the connection can also say so
+        ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
+        if (opts && opts->getKeyValue(NoProcessDefaults).getAsBool()) {
+            return 0;
+        }
+    }
 #if defined(_QORE_HAS_DATASOURCE_CONNECT_CHOOSERS) && defined(_QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS)
     QoreDatasourceConnectChoosers choosers;
     if (ds->getConnectChoosers(choosers, xsink)) {
@@ -109,8 +120,8 @@ static inline int check_values(const Datasource* ds, ExceptionSink* xsink) {
         : missing(ds->getHostName()) ? "host"
         : nullptr;
     if (opt) {
-        xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the connection has no '%s' value, which must be given: the "
-            "code that configured the connection cannot use the defaults of the process", opt);
+        xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the connection has no '%s' value, which must be given, as "
+            "the connection cannot use the defaults of the process", opt);
         return -1;
     }
     // libpq reads the service file whenever this variable is set, and no option prevents it

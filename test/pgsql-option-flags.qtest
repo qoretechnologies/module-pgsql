@@ -43,6 +43,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "transaction-lock-timeout-ms",
             "query-timeout",
             "tcp-user-timeout",
+            "no-process-defaults",
             "application-name",
             "connect-timeout",
             "sslmode",
@@ -76,7 +77,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
         #! an example datasource string with a credential and options whose values can be shown
         const Example = "pgsql:scott/tiger@orders%dbhost:5432{application-name=orders-svc,timezone=+01:00,"
             "keepalives=1,keepalives-idle=30,keepalives-interval=5,keepalives-count=4,tcp-user-timeout=15000,"
-            "optimal-numbers=1,connect-timeout=7}";
+            "optimal-numbers=1,no-process-defaults=0,connect-timeout=7}";
 
         #! the values of the options of Example that every version of the library shows
         const ExampleShown = {
@@ -88,6 +89,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "keepalives-count": "4",
             "tcp-user-timeout": "15000",
             "optimal-numbers": "1",
+            "no-process-defaults": "0",
         };
 
         #! the value of connect-timeout in Example
@@ -190,6 +192,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "transaction-lock-timeout-ms": 1500,
             "tcp-user-timeout": 15000,
             "numeric-numbers": True,
+            "no-process-defaults": True,
             "string-numbers": True,
             "connect-timeout": 7,
         };

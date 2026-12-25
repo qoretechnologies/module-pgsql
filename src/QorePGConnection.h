@@ -470,6 +470,8 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
 #define PGSQL_OPT_SSLMODE             "sslmode"
 #define PGSQL_OPT_SSLROOTCERT         "sslrootcert"
+// the connection takes no value from the process, see PgsqlProcessDefaults.h
+#define PGSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
 
 // connection option defaults: TCP keepalives are enabled with an aggressive idle time so that
 // PostgreSQL promptly detects and reaps backends orphaned by an unclean client exit (otherwise idle
@@ -569,6 +571,7 @@ protected:
 
     // libpq connection options (applied to the conninfo at connect time)
     bool opt_keepalives = PGSQL_DEF_KEEPALIVES;
+    bool opt_no_process_defaults = false;
     int opt_keepalives_idle = PGSQL_DEF_KEEPALIVES_IDLE;
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
@@ -881,6 +884,10 @@ public:
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT)) {
             return parseTcpUserTimeoutOption(val, opt_tcp_user_timeout, xsink);
         }
+        if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            opt_no_process_defaults = val.getAsBool();
+            return 0;
+        }
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME)) {
             QoreStringValueHelper str(val);
             opt_application_name = str->c_str();
@@ -968,6 +975,8 @@ public:
             return static_cast<int64>(opt_query_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
             return static_cast<int64>(opt_tcp_user_timeout);
+        if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS))
+            return opt_no_process_defaults;
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME))
             return new QoreStringNode(opt_application_name.c_str());
         if (!strcasecmp(opt, PGSQL_OPT_SSLMODE)) {

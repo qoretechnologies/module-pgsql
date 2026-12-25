@@ -116,7 +116,8 @@ if (exists event) {
 
     A connection gets none of them if any code that configured it (that created the datasource, or set its user
     name, password, database, host or port) is governed by a sandbox that does not trust it with uncontrolled APIs,
-    or runs with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, or acts for such code. The code that opens the
+    or runs with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, or acts for such code, or if the \c "no-process-defaults"
+    option is @ref True (@ref False does not change anything for such code). The code that opens the
     connection does not matter, so every connection of a pool and every reconnect is made in the same way. For such a
     connection:
     - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
