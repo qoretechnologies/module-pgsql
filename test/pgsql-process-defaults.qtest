@@ -273,6 +273,7 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
         addTestCase("option", \testOption());
+        addTestCase("the option of an open connection", \testOpenOption());
         addTestCase("snapshots", \testSnapshot());
         addTestCase("pools and reconnects", \testPool());
         addTestCase("a host that does not answer", \testTimeout());
@@ -879,12 +880,50 @@ Datasource sub configure(hash<auto> config) {
         Datasource ds = host.callFunction("configure", c);
         ds.setOption("no-process-defaults", True);
         checkNoPassword("set: ", host.callFunction("use", ds), listener.take());
+        # the name in another case has the same effect: in a hash, in a string and with setOption()
+        foreach string name in ("NO-PROCESS-DEFAULTS", "No-Process-Defaults", "no-process-defaultS") {
+            string label = name + ": ";
+            checkNoPassword(label, host.callFunction("open", c + {"options": {name: True}}), listener.take());
+            checkNoPassword(label + "pool: ", host.callFunction("pool", c + {"options": {name: True}}), listener.take());
+            checkNoPassword(label + "string: ", host.callFunction("open_string", sprintf("%s{%s}", str, name)),
+                listener.take());
+            ds = host.callFunction("configure", c);
+            ds.setOption(name, True);
+            checkNoPassword(label + "set: ", host.callFunction("use", ds), listener.take());
+            # one true value is enough
+            checkNoPassword(label + "two: ", host.callFunction("open", c + {
+                "options": {"no-process-defaults": False, name: True},
+            }), listener.take());
+            host.callFunction("open", c + {"options": {name: False}});
+            assertEq(Mark + "-password", listener.take().password, label + "False");
+        }
         # it cannot give a value of the process to code that may not have it
         foreach auto value in ((False, 0, "0")) {
             hash<auto> open = c + {"options": {"no-process-defaults": value}};
             closed(sprintf("%y", value), open, \checkNoPassword());
             host.callFunction("open", open);
             assertEq(Mark + "-password", listener.take().password, sprintf("%y", value));
+        }
+    }
+
+    #! getOption() gives the value with which the connection was opened, in whatever case the name is written
+    testOpenOption() {
+        *string connstr = ENV.QORE_DB_CONNSTR_PGSQL;
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_PGSQL is not set");
+        }
+        hash<auto> c = parse_datasource(connstr);
+        foreach string name in ("no-process-defaults", "NO-PROCESS-DEFAULTS") {
+            foreach bool value in (True, False) {
+                Datasource ds(c + {"options": c.options + {name: value}});
+                ds.open();
+                on_exit {
+                    ds.close();
+                }
+                foreach string other in ("no-process-defaults", "No-Process-Defaults") {
+                    assertEq(value, ds.getOption(other), sprintf("%s %y: %s", name, value, other));
+                }
+            }
         }
     }
 

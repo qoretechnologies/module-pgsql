@@ -64,6 +64,24 @@ constexpr const char* NoFile = "/dev/null/none";
 //! the datasource option for a connection that takes no value from the process, whoever configured it
 constexpr const char* NoProcessDefaults = "no-process-defaults";
 
+//! Returns true if the options of a datasource ask for a connection that takes no value from the process
+/** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
+    than once in different spellings, one true value is enough.
+
+    @param opts the options of the datasource; can be nullptr
+*/
+static inline bool wants_no_process_defaults(const QoreHashNode* opts) {
+    if (opts) {
+        ConstHashIterator hi(opts);
+        while (hi.next()) {
+            if (!strcasecmp(hi.getKey(), NoProcessDefaults) && hi.get().getAsBool()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 using OptionsHolder = std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>;
 
 //! Determines if the connection may use values of the process
@@ -76,7 +94,7 @@ static inline int check_chooser(const Datasource* ds, bool& host_values, Excepti
     {
         // the code that configured the connection can also say so
         ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
-        if (opts && opts->getKeyValue(NoProcessDefaults).getAsBool()) {
+        if (wants_no_process_defaults(*opts)) {
             return 0;
         }
     }

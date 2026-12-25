@@ -4591,7 +4591,7 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
                 }
                 opt_tcp_user_timeout_set = true;
             }
-            opt_no_process_defaults = opths->getKeyValue(PGSQL_OPT_NO_PROCESS_DEFAULTS).getAsBool();
+            opt_no_process_defaults = qore_pgsql_defaults::wants_no_process_defaults(*opths);
             v = opths->getKeyValue(PGSQL_OPT_APPLICATION_NAME);
             if (!v.isNothing()) {
                 QoreStringValueHelper str(v);
