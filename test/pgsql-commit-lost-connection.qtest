@@ -67,6 +67,12 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
             \nativeFindsLossTest());
         addTestCase("DatasourcePool: a COPY that finds the loss records it",
             \poolNativeFindsLossTest());
+        addTestCase("COMMIT PREPARED leaves a lost local transaction alone", \preparedTest());
+        addTestCase("lost commit of an already failed transaction", \abortedTest());
+        addTestCase("execRaw rejects unrepresentable SQL before sending it", \encodingTest());
+        addTestCase("reconnect after an autocommit SQLStatement", \autoStatementTest());
+        addTestCase("a local row count error after an implicit commit", \resultTest());
+        addTestCase("a conversion error fetching a committed result", \conversionTest());
         set_return_value(main());
     }
 
@@ -110,6 +116,142 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         auto res = killer.selectRow("select pg_terminate_backend(%v, 5000) as t", pid);
         killer.commit();
         assertTrue(res.t, "pg_terminate_backend terminated the backend");
+    }
+
+    #! returns True if Qore knows that the server commits statements outside a transaction (qore#9797)
+    private bool hasServerAutocommit() {
+        try {
+            Program p(PO_NEW_STYLE);
+            p.parse("int sub f() { return DBI_CAP_SERVER_AUTOCOMMIT; }", "check");
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    autoStatementTest() {
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.setAutoCommit(True);
+        SQLStatement stmt(ds);
+        on_exit stmt.rollback();
+        stmt.prepare("select pg_backend_pid() as pid");
+        stmt.exec();
+        assertTrue(stmt.next());
+        int pid = stmt.fetchRow().pid;
+        stmt.close();
+        if (hasServerAutocommit()) {
+            assertFalse(ds.inTransaction());
+        } else {
+            # older Qore keeps a transaction open for a statement also in autocommit mode
+            ds.rollback();
+        }
+        terminateBackend(pid);
+        assertNeq(pid, ds.selectRow("select pg_backend_pid() as pid").pid);
+        assertEq(2, ds.selectRow("select 2 as n").n);
+    }
+
+    resultTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        string sql = sprintf("insert into %s values (1), (2) returning id", table_name);
+        foreach bool ac in ((False, True)) {
+            ds.setAutoCommit(ac);
+            foreach bool write in ((False, True)) {
+                *hash<ExceptionInfo> err;
+                try {
+                    ds.selectRow(write ? sql : "select 1 union all select 2");
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex;
+                }
+                assertEq("DBI-SELECT-ROW-ERROR", err.err);
+                assertTrue(err.desc.contains("2 rows"));
+                assertEq(write, exists err.arg.commit_outcome_unknown);
+                if (write) {
+                    assertTrue(err.arg.commit_outcome_unknown);
+                    assertEq((1, 2), readIds());
+                    truncateTable();
+                }
+            }
+        }
+        ds.setAutoCommit(False);
+        ds.beginTransaction();
+        on_exit ds.rollback();
+        try {
+            ds.selectRow(sql);
+            fail("expected a row count error");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI-SELECT-ROW-ERROR", ex.err);
+            assertFalse(exists ex.arg.commit_outcome_unknown);
+        }
+        assertEq((), readIds());
+    }
+
+    conversionTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.setAutoCommit(True);
+        string typ = schema_name + ".test_enum";
+        ds.execRaw(sprintf("create type %s as enum ('val')", typ));
+        string sql = sprintf("insert into %s values (3) returning 'val'::%s", table_name, typ);
+        SQLStatement stmt(ds);
+        on_exit stmt.rollback();
+        stmt.prepare(sql);
+        stmt.exec();
+        assertTrue(stmt.next());
+        *hash<ExceptionInfo> err;
+        try {
+            stmt.fetchRow();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex;
+        }
+        assertEq("DBI:PGSQL:TYPE-ERROR", err.err);
+        assertTrue(err.arg.commit_outcome_unknown);
+        assertEq((3,), readIds());
+    }
+
+    preparedTest() {
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.beginTransaction();
+        terminateBackend(ds.selectRow("select pg_backend_pid() as pid").pid);
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.selectRow(), ("select 1",));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.execRaw(), ("/* a */ commit /* b */ prepared '"
+            + schema_name + "'",));
+        assertThrows("DBI:PGSQL:CONNECTION-ERROR", \ds.selectRow(), ("select 1",));
+        ds.rollback();
+        assertEq(1, ds.selectRow("select 1 as n").n);
+    }
+
+    abortedTest() {
+        truncateTable();
+        Datasource ds(ds_opts);
+        on_exit ds.close();
+        ds.exec(sprintf("insert into %s values (%%v)", table_name), 7);
+        int pid = ds.selectRow("select pg_backend_pid() as pid").pid;
+        assertThrows("DBI:PGSQL:ERROR", \ds.execRaw(), ("select 1/0",));
+        terminateBackend(pid);
+        *hash<ExceptionInfo> err;
+        try {
+            ds.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex;
+        }
+        assertEq("DBI:PGSQL:CONNECTION-ERROR", err.err);
+        assertFalse(exists err.arg.commit_outcome_unknown);
+        assertFalse(err.desc.contains("unknown"));
+        assertEq((), readIds());
+    }
+
+    encodingTest() {
+        Datasource ds(ds_opts + {"charset": "latin1"});
+        on_exit ds.close();
+        assertEq("LATIN1", ds.selectRow("select current_setting('client_encoding') as enc").enc);
+        assertThrows("ENCODING-CONVERSION-ERROR", \ds.execRaw(), ("select '€'",));
+        assertEq(1, ds.selectRow("select 1 as n").n);
+        ds.rollback();
     }
 
     datasourceKilledBeforeCommitTest() {

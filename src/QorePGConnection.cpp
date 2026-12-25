@@ -1816,6 +1816,7 @@ QorePgsqlStatement::~QorePgsqlStatement() {
 }
 
 void QorePgsqlStatement::reset() {
+    result_committed = false;
     if (res) {
         PQclear(res);
         res = 0;
@@ -3799,6 +3800,7 @@ PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* t
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
     PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink);
+    rememberStatus();
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
         // caller ends the transaction (a statement that resets the connection decides its own outcome, see
@@ -4011,10 +4013,14 @@ static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
     if (!p || !*p) {
         return QpgTxControl::None;
     }
-    if (qpg_kw_match(p, "commit") || qpg_kw_match(p, "end")) {
+    const char* next = nullptr;
+    if (qpg_kw_match(p, "commit", &next)) {
+        next = qpg_skip_ws_and_comments(next);
+        return next && qpg_kw_match(next, "prepared") ? QpgTxControl::CommitPrepared : QpgTxControl::Commit;
+    }
+    if (qpg_kw_match(p, "end")) {
         return QpgTxControl::Commit;
     }
-    const char* next = nullptr;
     if (qpg_kw_match(p, "rollback", &next) || qpg_kw_match(p, "abort", &next)) {
         // ROLLBACK [WORK | TRANSACTION] ends the transaction; ROLLBACK TO SAVEPOINT and ROLLBACK PREPARED do not
         next = qpg_skip_ws_and_comments(next);
@@ -4044,6 +4050,7 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
     if (tx_ctrl == QpgTxControl::None) {
         tx_ctrl = qpg_classify_tx_control_sql(sql);
     }
+    result_committed = false;
     bool outcome_unknown = false;
     int rc = execCommand(sql, xsink, tx_ctrl, outcome_unknown);
     if (rc && outcome_unknown) {
@@ -4088,7 +4095,11 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     const bool ends_tx = tx_ctrl == QpgTxControl::Commit || tx_ctrl == QpgTxControl::Prepare;
     // any other statement commits as well when the server has no transaction open
     const bool can_commit = tx_ctrl == QpgTxControl::None && !qpg_commits_nothing(sql, conn->autoCommit());
-    bool commits = ends_tx || (can_commit && conn->statementCommits());
+    // A prepared transaction is independent of this session. A failed local transaction
+    // cannot commit, even if its final ROLLBACK response is lost.
+    const bool may_finish = (ends_tx && !conn->serverTransactionFailed())
+        || (tx_ctrl == QpgTxControl::CommitPrepared && !server_tx);
+    bool commits = may_finish || (can_commit && conn->statementCommits());
 
     res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
     // true until the server's answer is known; also for a wait that a timeout or a cancellation has ended, and for an
@@ -4111,6 +4122,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
         } else if (commits && tx_ctrl != QpgTxControl::Prepare) {
             recordCommitted();
         }
+        // The answer is known. A plain query needs no warning for a local error reading its result,
+        // even in autocommit mode where a lost answer is treated conservatively.
+        result_committed = outcome_unknown = commits && !qpg_commits_nothing(sql, false);
         // a transaction that set the declared zone may have just ended
         if (conn->checkSessionTimeZone(xsink)) {
             return -1;
@@ -4133,7 +4147,7 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
             bool in_trans = conn->wasInTransaction(server_tx);
             bool no_retry = in_trans || tx_ctrl != QpgTxControl::None;
             if (no_retry) {
-                if (ends_tx && conn->commandSent()) {
+                if (may_finish && conn->commandSent()) {
                     conn->doLostCommitError(tx_ctrl == QpgTxControl::Prepare, res, xsink);
                 } else {
                     conn->doLostConnectionError(true, res, xsink);
@@ -4198,6 +4212,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     if (!result && commits) {
         // executed again on a new session
         recordCommitted();
+    }
+    if (!result) {
+        result_committed = outcome_unknown = commits && !qpg_commits_nothing(sql, false);
     }
     // a failed statement can also end a transaction that set the declared zone (ex: a failed commit)
     if (PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
@@ -4963,6 +4980,7 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
 }
 
 void QorePGConnection::resetConnection() {
+    last_status = PQTRANS_UNKNOWN;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     if (limit_wait) {
         // PQreset() waits for the server without a limit
@@ -4983,10 +5001,12 @@ void QorePGConnection::resetConnection() {
             }
             st = PQresetPoll(pc);
         }
+        rememberStatus();
         return;
     }
 #endif
     PQreset(pc);
+    rememberStatus();
 }
 
 int QorePGConnection::endLostTransaction(ExceptionSink* xsink) {
@@ -5092,6 +5112,7 @@ QoreListNode* QorePGConnection::selectRows(const QoreString* qstr, const QoreLis
     if (res.exec(qstr, args, xsink))
         return NULL;
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     return res.getOutputList(xsink);
 }
 
@@ -5103,6 +5124,7 @@ QoreValue QorePGConnection::selectRowsTyped(const QoreString* qstr, const QoreLi
         return QoreValue();
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     ReferenceHolder<QoreListNode> rows(res.getOutputList(xsink), xsink);
     if (*xsink || !rows) {
         return QoreValue();
@@ -5124,6 +5146,7 @@ QoreHashNode* QorePGConnection::selectRow(const QoreString* qstr, const QoreList
     if (res.exec(qstr, args, xsink))
         return NULL;
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     return res.getSingleRow(xsink);
 }
 
@@ -5133,6 +5156,7 @@ QoreValue QorePGConnection::select(const QoreString* qstr, const QoreListNode* a
     if (res.exec(qstr, args, xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink, true);
 
@@ -5147,6 +5171,7 @@ QoreValue QorePGConnection::selectTyped(const QoreString* qstr, const QoreListNo
         return QoreValue();
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (!res.hasResultData()) {
         return res.rowsAffected();
     }
@@ -5175,6 +5200,7 @@ QoreColumnarResult* QorePGConnection::selectColumnar(const QoreString* qstr, con
         return nullptr;
     }
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (!res.hasResultData()) {
         xsink->raiseException("COLUMNAR-RESULT-ERROR",
             "Datasource::selectColumnar() requires an SQL statement returning result columns");
@@ -5447,7 +5473,7 @@ private:
 // has been flushed the result can be drained after a cancellation, just as for a query.
 class PgsqlCopyIo {
 public:
-    PgsqlCopyIo(const QorePGConnection& conn_owner, PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
+    PgsqlCopyIo(QorePGConnection& conn_owner, PGconn*& conn, int timeout_ms, ExceptionSink* xsink)
         : owner(conn_owner), pc(conn)
 #ifdef _QORE_HAS_CANCELLABLE_POLL
         , timeout(timeout_ms), deadline(timeout ? q_clock_getmicros_monotonic() / 1000 + timeout : -1),
@@ -5516,6 +5542,7 @@ public:
 #endif
             PGresult* result = PQgetResult(pc);
             if (!result) {
+                owner.rememberStatus();
                 return first.release();
             }
 #ifdef _QORE_HAS_CANCELLABLE_POLL
@@ -5560,7 +5587,7 @@ public:
 
 private:
     //! the connection, which masks its values in libpq messages
-    const QorePGConnection& owner;
+    QorePGConnection& owner;
     PGconn*& pc;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     int timeout;
@@ -6152,6 +6179,7 @@ QoreValue QorePGConnection::exec(const QoreString* qstr, const QoreListNode* arg
     if (res.exec(qstr, args, xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink);
 
@@ -6163,9 +6191,14 @@ QoreValue QorePGConnection::execRaw(const QoreString* qstr, ExceptionSink *xsink
     // convert string to required character encoding or copy
     std::unique_ptr<QoreString> ccstr(qstr->convertEncoding(ds->getQoreEncoding(), xsink));
 
+    if (!ccstr) {
+        markIfPartlyCommitted(xsink);
+        return QoreValue();
+    }
     if (res.exec(ccstr->c_str(), xsink))
         return QoreValue();
 
+    QorePgsqlStatement::ResultGuard guard(res, xsink);
     if (res.hasResultData())
         return res.getOutputHash(xsink);
 

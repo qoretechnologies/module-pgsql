@@ -4,6 +4,11 @@
 
     @tableofcontents
 
+    @section pgsql312 pgsql Driver Version 3.12
+    - corrected reconnects after autocommit statements, the handling of failed and prepared transactions and
+      @ref pgsql_commit_outcome "commit warnings" on result errors, and made \c execRaw() report encoding errors
+      (<a href="https://github.com/qoretechnologies/qore/issues/9797">issue 9797</a>)
+
     @section pgsql311 pgsql Driver Version 3.11
     - the driver now reports the SQLSTATE of a refused login in the exception argument (see @ref pgsql_connection_values)
       (<a href="https://github.com/qoretechnologies/qore/issues/9984">issue 9984</a>)

@@ -606,6 +606,8 @@ protected:
     bool tx_partly_committed = false;
     //! the last command was given to libpq while the connection was up, so the server can have received it
     bool command_sent = false;
+    //! Last ReadyForQuery of this session. libpq forgets it on connection loss.
+    PGTransactionStatusType last_status = PQTRANS_UNKNOWN;
 
     // Dynamic extension type OIDs (discovered per-connection from pg_type)
     // 0 means the type is not available (extension not installed)
@@ -1101,32 +1103,32 @@ public:
         return ds;
     }
 
-    //! returns true if the caller has started a transaction on the datasource
-    /** Three sources are combined, as none of them covers every case alone:
-        - Datasource::activeTransaction(): a statement has run in the transaction;
-        - Datasource::isInTransaction(): set by beginTransaction() (explicit BEGIN) before any statement has run, and
-          by an SQLStatement that holds the connection;
-        - @a server_tx: the server's own report (see serverInTransaction()) as of the previous statement, which also
-          covers a BEGIN that the driver sent for the first statement of an implicit transaction and BEGIN or
-          START TRANSACTION sent as SQL in autocommit mode (qore#9575)
+    //! Remember each completed command, including a failed one. COPY is still active until its final answer.
+    DLLLOCAL void rememberStatus() {
+        if (pc) {
+            PGTransactionStatusType status = PQtransactionStatus(pc);
+            if (status != PQTRANS_UNKNOWN && status != PQTRANS_ACTIVE) {
+                last_status = status;
+            }
+        }
+    }
 
-        @param server_tx the result of serverInTransaction() read before the statement was sent: libpq reports an
-        unknown state once the connection is lost
+    //! In autocommit mode only the server knows whether SQL opened a transaction. Older Qore versions
+    /** also set the datasource flags for an SQLStatement that just held the connection (qore#9797).
+        Otherwise keep both flags: beginTransaction() counts even before the first statement (qore#9575).
     */
     DLLLOCAL bool wasInTransaction(bool server_tx) const {
-        return server_tx || ds->activeTransaction() || ds->isInTransaction();
+        return server_tx || (!autoCommit() && datasourceInTransaction());
+    }
+
+    //! A COMMIT in a failed transaction can only roll it back. Read before sending the command.
+    DLLLOCAL bool serverTransactionFailed() const {
+        return last_status == PQTRANS_INERROR;
     }
 
     //! returns true if the server had a transaction open (also a failed one) when the last statement ended
-    /** libpq keeps the status from the server's last ReadyForQuery, so this must be read before a statement is sent:
-        after the connection is lost, PQtransactionStatus() returns PQTRANS_UNKNOWN
-    */
     DLLLOCAL bool serverInTransaction() const {
-        if (!pc) {
-            return false;
-        }
-        PGTransactionStatusType st = PQtransactionStatus(pc);
-        return st == PQTRANS_INTRANS || st == PQTRANS_INERROR;
+        return last_status == PQTRANS_INTRANS || last_status == PQTRANS_INERROR;
     }
 
     //! returns true if a transaction that the caller started was lost with its session and the loss has been reported
@@ -1334,6 +1336,8 @@ public:
 enum class QpgTxControl : unsigned char {
     None = 0,
     Commit,
+    //! COMMIT PREPARED acts on another transaction, never on this session's local transaction
+    CommitPrepared,
     //! a ROLLBACK that ends the whole transaction (not ROLLBACK TO SAVEPOINT or ROLLBACK PREPARED)
     Rollback,
     //! PREPARE TRANSACTION
@@ -1364,6 +1368,8 @@ protected:
     bool money_frac_digits_read = false;
     //! true if a select method of the datasource executes the statement, see recordCommitted()
     bool select_method = false;
+    //! A result can outlive the call that committed its statement, including across SQLStatement fetches.
+    bool result_committed = false;
 
     DLLLOCAL QoreValue getValue(int row, int col, ExceptionSink *xsink);
     // returns 0 for OK, -1 for error
@@ -1396,6 +1402,23 @@ protected:
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
+    //! Keep the original result error and warn the caller that repeating the statement can repeat its writes.
+    class ResultGuard {
+        ExceptionSink* xsink;
+        bool committed;
+
+    public:
+        DLLLOCAL ResultGuard(const QorePgsqlStatement& stmt, ExceptionSink* xsink)
+                : xsink(xsink), committed(stmt.result_committed || stmt.conn->partlyCommitted()) {
+        }
+
+        DLLLOCAL ~ResultGuard() {
+            if (committed && *xsink) {
+                QorePGConnection::markCommitOutcomeUnknown(xsink);
+            }
+        }
+    };
+
     //! the statement is executed by a select method of the datasource, which starts no transaction
     DLLLOCAL void setSelectMethod() {
         select_method = true;

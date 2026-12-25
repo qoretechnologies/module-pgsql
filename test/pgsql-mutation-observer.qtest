@@ -282,7 +282,8 @@ class PgsqlMutationObserverTest inherits QUnit::Test {
             # The refused close left the failed COPY transaction for the caller to end.
             db.rollback();
         } else {
-            assertEq(NOTHING, close_error);
+            # Older Qore closes the datasource and reports the automatic rollback of the open transaction.
+            assertEq("DATASOURCE-TRANSACTION-EXCEPTION", close_error);
         }
         # The datasource can be used again in either case.
         assertEq(0, db.selectRow(sprintf("select count(1) as c from %s", TableName)).c);
