@@ -13,6 +13,10 @@
     - the new \c "no-process-defaults" option makes a connection in this way whoever configured it; it is an option that
       chooses the connection target, so code in a sandbox that may only use the datasources that other code lends it
       cannot change it (see @ref pgsqloptionsguide)
+    - passing \c NOTHING to \c "sslmode" or \c "sslrootcert" now unsets the option (while \c "" remains rejected), and
+      \c "sslmode" values requiring TLS (\c "require", \c "verify-ca", \c "verify-full") now set
+      \c gssencmode=disable on libpq 12 or later so GSSAPI encryption cannot shadow TLS enforcement (see
+      @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/9958">qore issue 9958</a>)
 
     @section pgsql312 pgsql Driver Version 3.12
     - @ref pgsqlcapabilitiesguide "SQLStatement::describe()" reads prepared statement metadata without executing the SQL

@@ -4284,6 +4284,15 @@ static bool pgsql_libpq_has_tcp_user_timeout() {
 #endif
 }
 
+// returns true if the libpq client library in use accepts the gssencmode connection parameter
+static bool pgsql_libpq_has_gssencmode() {
+#ifdef HAVE_PQLIBVERSION
+    return PQlibVersion() >= PGSQL_GSSENCMODE_MIN_LIBPQ;
+#else
+    return false;
+#endif
+}
+
 struct PgsqlPinnedSockets::Entry {
 #ifdef PGSQL_PINNED_SOCKETS
     //! the pinned path of the socket
@@ -4679,6 +4688,13 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
     // PGSERVICE, and any embedded connection-string parameters
     if (!opt_sslmode.empty()) {
         conninfo.sprintf(" sslmode='%s'", opt_sslmode.c_str());
+        // With Kerberos credentials and a server offering GSSAPI encryption, libpq prefers GSSAPI
+        // encryption over TLS even with sslmode=require or stricter, which would fail our PQsslInUse()
+        // check below; disable GSSAPI encryption when TLS is required, as the libpq documentation advises
+        // (qore#9958)
+        if (sslModeRequiresTls(opt_sslmode) && pgsql_libpq_has_gssencmode()) {
+            conninfo.concat(" gssencmode='disable'");
+        }
     }
     if (!opt_sslrootcert.empty()) {
         QoreString cert_esc;

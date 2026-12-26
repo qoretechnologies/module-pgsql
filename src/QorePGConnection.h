@@ -488,6 +488,8 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_DEF_TCP_USER_TIMEOUT    30000
 // first libpq version supporting the tcp_user_timeout connection parameter (PostgreSQL 12)
 #define PGSQL_TCP_USER_TIMEOUT_MIN_LIBPQ 120000
+// first libpq version supporting the gssencmode connection parameter (PostgreSQL 12)
+#define PGSQL_GSSENCMODE_MIN_LIBPQ 120000
 
 //! RAII helper for PostgreSQL query cancellation
 /** Registers a cancel callback with the sandbox manager before blocking operations.
@@ -752,10 +754,14 @@ public:
         return 0;
     }
 
-    //! validates an sslmode option value and stores it in \a out
+    //! validates an sslmode option value and stores it in \a out (NOTHING clears \a out)
     /** @return 0 for success, -1 if the value is unknown (exception raised)
     */
     DLLLOCAL static int parseSslModeOption(const QoreValue val, std::string& out, ExceptionSink* xsink) {
+        if (val.isNothing()) {
+            out.clear();
+            return 0;
+        }
         QoreStringValueHelper str(val);
         const char* s = str->c_str();
         if (!strcmp(s, "disable") || !strcmp(s, "allow") || !strcmp(s, "prefer")
@@ -768,11 +774,16 @@ public:
         return -1;
     }
 
-    //! validates an sslrootcert option value (including filesystem restrictions of its setter and readability)
+    //! validates an sslrootcert option value (including filesystem restrictions of its setter and readability;
+    //! NOTHING clears \a out)
     /** @return 0 for success, -1 if invalid, unreadable, or denied by filesystem restrictions (exception raised)
     */
     DLLLOCAL static int parseSslRootCertOption(const Datasource* ds, const QoreValue val, std::string& out,
             ExceptionSink* xsink) {
+        if (val.isNothing()) {
+            out.clear();
+            return 0;
+        }
         QoreStringValueHelper str(val);
         if (str->empty()) {
             xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "invalid '%s' value: path must not be empty",
