@@ -27,6 +27,7 @@
 #include <qore/safe_dslist>
 #include <qore/QoreSandboxManager.h>
 
+#include "PgsqlProcessDefaults.h"
 #include "PgsqlRedact.h"
 
 #include <atomic>
@@ -469,6 +470,8 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
 #define PGSQL_OPT_SSLMODE             "sslmode"
 #define PGSQL_OPT_SSLROOTCERT         "sslrootcert"
+// the connection takes no value from the process, see PgsqlProcessDefaults.h
+#define PGSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
 
 // connection option defaults: TCP keepalives are enabled with an aggressive idle time so that
 // PostgreSQL promptly detects and reaps backends orphaned by an unclean client exit (otherwise idle
@@ -485,6 +488,8 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_DEF_TCP_USER_TIMEOUT    30000
 // first libpq version supporting the tcp_user_timeout connection parameter (PostgreSQL 12)
 #define PGSQL_TCP_USER_TIMEOUT_MIN_LIBPQ 120000
+// first libpq version supporting the gssencmode connection parameter (PostgreSQL 12)
+#define PGSQL_GSSENCMODE_MIN_LIBPQ 120000
 
 //! RAII helper for PostgreSQL query cancellation
 /** Registers a cancel callback with the sandbox manager before blocking operations.
@@ -568,6 +573,7 @@ protected:
 
     // libpq connection options (applied to the conninfo at connect time)
     bool opt_keepalives = PGSQL_DEF_KEEPALIVES;
+    bool opt_no_process_defaults = false;
     int opt_keepalives_idle = PGSQL_DEF_KEEPALIVES_IDLE;
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
@@ -632,7 +638,7 @@ protected:
     bool abort_pending = false;
 
 public:
-    DLLLOCAL QorePGConnection(Datasource* d, const char *str, ExceptionSink *xsink,
+    DLLLOCAL QorePGConnection(Datasource* d, const char *str, bool host_values, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned = PgsqlPinnedSockets());
     DLLLOCAL ~QorePGConnection();
 
@@ -748,10 +754,14 @@ public:
         return 0;
     }
 
-    //! validates an sslmode option value and stores it in \a out
+    //! validates an sslmode option value and stores it in \a out (NOTHING clears \a out)
     /** @return 0 for success, -1 if the value is unknown (exception raised)
     */
     DLLLOCAL static int parseSslModeOption(const QoreValue val, std::string& out, ExceptionSink* xsink) {
+        if (val.isNothing()) {
+            out.clear();
+            return 0;
+        }
         QoreStringValueHelper str(val);
         const char* s = str->c_str();
         if (!strcmp(s, "disable") || !strcmp(s, "allow") || !strcmp(s, "prefer")
@@ -764,11 +774,16 @@ public:
         return -1;
     }
 
-    //! validates an sslrootcert option value (including filesystem restrictions of its setter and readability)
+    //! validates an sslrootcert option value (including filesystem restrictions of its setter and readability;
+    //! NOTHING clears \a out)
     /** @return 0 for success, -1 if invalid, unreadable, or denied by filesystem restrictions (exception raised)
     */
     DLLLOCAL static int parseSslRootCertOption(const Datasource* ds, const QoreValue val, std::string& out,
             ExceptionSink* xsink) {
+        if (val.isNothing()) {
+            out.clear();
+            return 0;
+        }
         QoreStringValueHelper str(val);
         if (str->empty()) {
             xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "invalid '%s' value: path must not be empty",
@@ -880,6 +895,9 @@ public:
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT)) {
             return parseTcpUserTimeoutOption(val, opt_tcp_user_timeout, xsink);
         }
+        if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            return qore_pgsql_defaults::parse_no_process_defaults(val, opt_no_process_defaults, xsink);
+        }
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME)) {
             QoreStringValueHelper str(val);
             opt_application_name = str->c_str();
@@ -967,6 +985,8 @@ public:
             return static_cast<int64>(opt_query_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
             return static_cast<int64>(opt_tcp_user_timeout);
+        if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS))
+            return opt_no_process_defaults;
         if (!strcasecmp(opt, PGSQL_OPT_APPLICATION_NAME))
             return new QoreStringNode(opt_application_name.c_str());
         if (!strcasecmp(opt, PGSQL_OPT_SSLMODE)) {
@@ -1067,6 +1087,8 @@ public:
     */
     DLLLOCAL int checkStandbyReadOnly(const PGresult* res, ExceptionSink* xsink);
 
+    enum class Request { Execute, Prepare, Describe };
+
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
     /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
         connection is found lost by a send and a transaction was open before it (the server's own report of the last
@@ -1074,11 +1096,11 @@ public:
         later statement runs in autocommit mode on the connection that is reset afterwards (qore#9602)
     */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request = Request::Execute);
 
     //! the send itself of execQuery(), which records nothing
     DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request);
 
     //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
     //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
@@ -1476,6 +1498,7 @@ public:
     // returns 0 for OK, -1 for error
     DLLLOCAL int prepare(const QoreString& sql, const QoreListNode* args, bool n_parse, ExceptionSink* xsink);
     DLLLOCAL int bind(const QoreListNode& l, ExceptionSink* xsink);
+    DLLLOCAL int execDescribe(ExceptionSink* xsink);
     DLLLOCAL int exec(ExceptionSink* xsink);
     DLLLOCAL QoreHashNode* fetchRow(ExceptionSink* xsink);
     DLLLOCAL QoreListNode* fetchRows(int rows, ExceptionSink* xsink);

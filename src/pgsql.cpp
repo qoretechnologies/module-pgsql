@@ -76,8 +76,9 @@ extern "C" DLLEXPORT void pgsql_qore_module_desc(QoreModuleInfo& mod_info) {
 
 static int pgsql_caps = DBI_CAP_TRANSACTION_MANAGEMENT
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-   // the driver declares the options that choose the connection target: none of its options does, so the setters of
-   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // the driver declares the options that choose the connection target: the TLS options and
+   // "no-process-defaults" do (libpq completes the target with values of the process without it), so the setters of
+   // its other options are not counted as code that chose the connection in the sandbox checks of the Qore library
    // (qore#8346)
    | DBI_CAP_DESTINATION_OPTIONS
 #endif
@@ -372,6 +373,11 @@ static int pgsql_get_targets(Datasource* ds, std::vector<PgsqlTarget>& targets, 
         "cannot connect to the addresses checked against the sandbox only; libpq 12 or later is required");
     return -1;
 #endif
+    bool host_values;
+    if (qore_pgsql_defaults::check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_pgsql_defaults::check_values(ds, xsink))) {
+        return -1;
+    }
     QoreString conninfo;
     pgsql_conninfo(ds, conninfo);
     char* err = nullptr;
@@ -386,7 +392,9 @@ static int pgsql_get_targets(Datasource* ds, std::vector<PgsqlTarget>& targets, 
         }
         return -1;
     }
-    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> defaults(PQconndefaults(), PQconninfoFree);
+    // a connection that takes no value from the process has only the compiled-in defaults
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> defaults(
+        host_values ? PQconndefaults() : PQconninfoParse("", nullptr), PQconninfoFree);
     if (!defaults) {
         xsink->raiseException("DBI:PGSQL:ERROR", "could not allocate the PostgreSQL connection defaults");
         return -1;
@@ -628,6 +636,12 @@ static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
     // the debug output does not name the connection's values
     printd(5, "qore_pgsql_open() datasource %p\n", ds);
 
+    bool host_values;
+    if (qore_pgsql_defaults::check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_pgsql_defaults::check_values(ds, xsink))) {
+        return -1;
+    }
+
     // string for connection arguments
     QoreString lstr;
     PgsqlPinnedSockets pinned;
@@ -658,7 +672,7 @@ static int qore_pgsql_open(Datasource* ds, ExceptionSink* xsink) {
         ds->setQoreEncoding(QCS_DEFAULT);
     }
 
-    QorePGConnection* pc = new QorePGConnection(ds, lstr.c_str(), xsink, std::move(pinned));
+    QorePGConnection* pc = new QorePGConnection(ds, lstr.c_str(), host_values, xsink, std::move(pinned));
 
     if (*xsink) {
         delete pc;
@@ -738,6 +752,14 @@ static int pgsql_stmt_exec(SQLStatement* stmt, ExceptionSink* xsink) {
    assert(bg);
 
    return bg->exec(xsink);
+}
+
+static int pgsql_stmt_exec_describe(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
+   QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement* )stmt->getPrivateData();
+   assert(bg);
+
+   return bg->execDescribe(xsink);
 }
 
 static int pgsql_stmt_define(SQLStatement* stmt, ExceptionSink* xsink) {
@@ -898,6 +920,7 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     methods.add(QDBI_METHOD_STMT_BIND_PLACEHOLDERS, pgsql_stmt_bind_placeholders);
     methods.add(QDBI_METHOD_STMT_BIND_VALUES, pgsql_stmt_bind_values);
     methods.add(QDBI_METHOD_STMT_EXEC, pgsql_stmt_exec);
+    methods.add(QDBI_METHOD_STMT_EXEC_DESCRIBE, pgsql_stmt_exec_describe);
     methods.add(QDBI_METHOD_STMT_DEFINE, pgsql_stmt_define);
     methods.add(QDBI_METHOD_STMT_FETCH_ROW, pgsql_stmt_fetch_row);
     methods.add(QDBI_METHOD_STMT_FETCH_ROWS, pgsql_stmt_fetch_rows);
@@ -918,8 +941,9 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     // every option is registered with option flags, which is the driver's decision about the option: none of the
     // options can hold a credential or a connection string (no QDBI_OPT_SENSITIVE), so the Qore library can show
     // their values in the masked forms of a datasource, such as the safe URL of a db:// connection (qore#7070,
-    // module-pgsql#89).  The TLS options (sslmode, sslrootcert) choose which server is accepted and are registered
-    // with QDBI_OPT_DESTINATION (qore#9897); none of the other options chooses the connection target (qore#8346).
+    // module-pgsql#89).  The TLS options (sslmode, sslrootcert) choose which server is accepted, and
+    // "no-process-defaults" what libpq completes with values of the process: these are registered with
+    // QDBI_OPT_DESTINATION (qore#9897); none of the other options chooses the connection target (qore#8346).
     auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr,
             int flags = 0) {
 #ifdef QORE_HAVE_DBI_SENSITIVE_OPTIONS
@@ -956,6 +980,16 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
 #endif
     register_plain_option(PGSQL_OPT_SSLMODE, "TLS connection mode (libpq sslmode): 'disable', 'allow', 'prefer', 'require', 'verify-ca', or 'verify-full'; unset by default (libpq default / PGSSLMODE applies); when set, overrides PGSSLMODE and service-file settings", stringTypeInfo, tls_opt_flags);
     register_plain_option(PGSQL_OPT_SSLROOTCERT, "path to a file of trusted CA certificates for verifying the server certificate (libpq sslrootcert, or 'system' with libpq 16+); unset by default; subject to the filesystem restrictions and sandbox policy of the code that sets the option", stringTypeInfo, tls_opt_flags);
+    register_plain_option(PGSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the connection uses only the values given in the "
+        "datasource, and none that libpq takes from the process, such as environment variables, the password file or the "
+        "name of the system user (default: False; always the case for a connection that code in a sandbox configured)",
+        boolTypeInfo,
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+        QDBI_OPT_DESTINATION
+#else
+        0
+#endif
+        );
 
     DBID_PGSQL = DBI.registerDriver("pgsql", methods, pgsql_caps);
 }

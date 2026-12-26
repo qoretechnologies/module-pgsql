@@ -101,6 +101,12 @@ class PgsqlConnectionForwarder {
         while (True) {
             Socket client = listener.accept();
             if (stopping) {
+                # stop() closes its connection: closing this end first can make its connect() fail
+                try {
+                    client.recvBinary(1, 30s);
+                } catch (hash<ExceptionInfo> ex) {
+                    # the connection was closed
+                }
                 client.close();
                 break;
             }
@@ -231,6 +237,16 @@ class PgsqlReconnectSandboxTest inherits QUnit::Test {
 %endif
         sm.setNetworkDefaultPolicy(True);
         sm.setFilesystemDefaultPolicy(True);
+        # the database can be one that accepts a connection to its socket without a password, which other sandboxed code
+        # cannot use (see pgsql-process-defaults.qtest)
+        try {
+            call_object_method(sm, "setUncontrolledApiPolicy", True);
+        } catch (hash<ExceptionInfo> ex) {
+            # an earlier Qore has no such policy
+            if (ex.err != "METHOD-DOES-NOT-EXIST") {
+                rethrow;
+            }
+        }
         return sm;
     }
 

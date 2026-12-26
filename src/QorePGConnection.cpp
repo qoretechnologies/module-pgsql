@@ -222,6 +222,8 @@ public:
                 || !join(ports, port_list, xsink)) {
                 return nullptr;
             }
+            // the options have every value that the first attempt was given, also the empty ones, so nothing is
+            // completed from the process here if it was not completed there
             for (const PQconninfoOption* p = options.get(); p->keyword; ++p) {
                 if ((p - options.get()) % 100 == 0 && qore_check_cancel(xsink)) {
                     return nullptr;
@@ -3796,10 +3798,10 @@ static bool pgsql_interrupt_query(PGconn* pc, bool flushed) {
 #endif
 
 PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
-    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink);
+    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink, request);
     rememberStatus();
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
@@ -3839,7 +3841,7 @@ private:
 };
 
 PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
     command_sent = false;
     if (!pc) {
         xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
@@ -3852,6 +3854,12 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
 #ifndef _QORE_HAS_CANCELLABLE_POLL
     QorePGCancelHelper cancel(pc);
     command_sent = PQstatus(pc) == CONNECTION_OK && PQtransactionStatus(pc) != PQTRANS_ACTIVE;
+    if (request == Request::Prepare) {
+        return PQprepare(pc, "", sql, nparams, types);
+    }
+    if (request == Request::Describe) {
+        return PQdescribePrepared(pc, "");
+    }
     return nparams < 0 ? PQexec(pc, sql)
         : PQexecParams(pc, sql, nparams, types, values, lengths, formats, result_format);
 #else
@@ -3873,8 +3881,15 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
             }
         }
     } restore{pc, blocking};
-    int sent = nparams < 0 ? PQsendQuery(pc, sql)
-        : PQsendQueryParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    int sent;
+    if (request == Request::Prepare) {
+        sent = PQsendPrepare(pc, "", sql, nparams, types);
+    } else if (request == Request::Describe) {
+        sent = PQsendDescribePrepared(pc, "");
+    } else {
+        sent = nparams < 0 ? PQsendQuery(pc, sql)
+            : PQsendQueryParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    }
     if (!sent) {
         return nullptr;
     }
@@ -4269,6 +4284,15 @@ static bool pgsql_libpq_has_tcp_user_timeout() {
 #endif
 }
 
+// returns true if the libpq client library in use accepts the gssencmode connection parameter
+static bool pgsql_libpq_has_gssencmode() {
+#ifdef HAVE_PQLIBVERSION
+    return PQlibVersion() >= PGSQL_GSSENCMODE_MIN_LIBPQ;
+#else
+    return false;
+#endif
+}
+
 struct PgsqlPinnedSockets::Entry {
 #ifdef PGSQL_PINNED_SOCKETS
     //! the pinned path of the socket
@@ -4544,7 +4568,7 @@ void QorePGConnection::addConnectionSecrets() {
     qore_pgsql_redact::sort_secrets(secrets);
 }
 
-QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink *xsink,
+QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_values, ExceptionSink *xsink,
         PgsqlPinnedSockets&& pinned)
         : ds(d), pinned(std::move(pinned)), pc(nullptr), server_tz(currentTZ()),
             interval_has_day(false),
@@ -4588,6 +4612,9 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
                     return;
                 }
                 opt_tcp_user_timeout_set = true;
+            }
+            if (qore_pgsql_defaults::wants_no_process_defaults(*opths, opt_no_process_defaults, xsink)) {
+                return;
             }
             v = opths->getKeyValue(PGSQL_OPT_APPLICATION_NAME);
             if (!v.isNothing()) {
@@ -4661,6 +4688,13 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     // PGSERVICE, and any embedded connection-string parameters
     if (!opt_sslmode.empty()) {
         conninfo.sprintf(" sslmode='%s'", opt_sslmode.c_str());
+        // With Kerberos credentials and a server offering GSSAPI encryption, libpq prefers GSSAPI
+        // encryption over TLS even with sslmode=require or stricter, which would fail our PQsslInUse()
+        // check below; disable GSSAPI encryption when TLS is required, as the libpq documentation advises
+        // (qore#9958)
+        if (sslModeRequiresTls(opt_sslmode) && pgsql_libpq_has_gssencmode()) {
+            conninfo.concat(" gssencmode='disable'");
+        }
     }
     if (!opt_sslrootcert.empty()) {
         QoreString cert_esc;
@@ -4673,6 +4707,11 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
         conninfo.sprintf(" sslrootcert='%s'", cert_esc.c_str());
     }
 
+    // libpq must find nothing to complete from the process
+    if (!host_values && qore_pgsql_defaults::close_conninfo(conninfo, secrets, xsink)) {
+        return;
+    }
+
     pc = pgsql_connect_cancellable(conninfo.c_str(), opt_connect_timeout, xsink);
     // the values that libpq used, also from its environment or defaults, are masked in its messages too
     addConnectionSecrets();
@@ -4680,6 +4719,12 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, ExceptionSink
     // Check if connection was interrupted or failed
     if (!pc || PQstatus(pc) != CONNECTION_OK) {
         if (!*xsink) {
+            if (!host_values && pc && PQconnectionNeedsPassword(pc)) {
+                xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "the PostgreSQL server asks for a password, and the "
+                    "connection has no 'pass' value, which must be given, as the connection cannot use the defaults "
+                    "of the process");
+                return;
+            }
             doError(nullptr, xsink, true);
         }
         return;
@@ -6404,6 +6449,30 @@ int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink
     }
 
     targs = l.listRefSelf();
+    return 0;
+}
+
+// Use the unnamed statement so there is no server-side name to manage. The next parse replaces it.
+// Both requests use the same timeout, cancellation and transaction tracking as an ordinary query.
+int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
+    // parse() rewrites markers and collects parameters. A failed describe leaves the original statement
+    // open, so keep both the SQL and the parameter buffers local to this attempt.
+    QoreString text(*sql);
+    QorePgsqlPreparedStatement attempt(conn->getDs());
+    if (do_parse && attempt.parse(&text, targs, xsink)) {
+        return -1;
+    }
+    using Request = QorePGConnection::Request;
+    for (Request request : {Request::Prepare, Request::Describe}) {
+        std::unique_ptr<PGresult, decltype(&PQclear)> result(conn->execQuery(text.c_str(), attempt.nParams,
+            attempt.paramTypes, nullptr, nullptr, nullptr, 0, xsink, request), PQclear);
+        if (*xsink || conn->raiseIfLostInTransaction(result.get(), xsink) || conn->checkResult(result.get(), xsink)) {
+            return -1;
+        }
+        if (request == Request::Describe) {
+            res = result.release();
+        }
+    }
     return 0;
 }
 

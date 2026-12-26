@@ -79,7 +79,8 @@ if (exists event) {
     In a %Qore version that checks DBI connections against the sandbox, a connection opened by code governed by a
     sandbox is checked against its network and filesystem policy before it is opened.  The driver reports every
     destination that libpq would connect to, completing the connection parameters with libpq's defaults as libpq does
-    (the \c PGHOST, \c PGHOSTADDR and \c PGPORT environment variables and the compiled-in port and socket directory):
+    (the compiled-in port and, for code that can use values of the process, the \c PGHOST, \c PGHOSTADDR and
+    \c PGPORT environment variables and the compiled-in socket directory; see @ref pgsqlprocessvalues):
     - every entry of a multi-host list (\c "host1,host2"), with its port
     - a host by TCP, or the address given with \c PGHOSTADDR instead of the host name
     - a host that is a directory, or no host, as the UNIX socket <tt>.s.PGSQL.&lt;port&gt;</tt> in that directory or in libpq's
@@ -107,6 +108,58 @@ if (exists event) {
     Pinning the connection needs libpq 12 or later; with an older libpq, code governed by a sandbox that restricts
     the network or the filesystem cannot open a connection.
 
+    @subsection pgsqlprocessvalues Values of the Process
+
+    libpq completes a connection with values of the process that it runs in: its environment variables (\c PGUSER,
+    \c PGPASSWORD, \c PGHOST and the others), the user's password file, service file and TLS files (client certificate
+    and key, trusted certificates, revocation list), the Kerberos ticket, and the name of the system user.
+
+    A connection gets none of them if any code that configured it runs in a sandbox (with a \c SandboxManager) or acts
+    for such code, or if the \c "no-process-defaults" option is on (switching it off does not change anything for code
+    in a sandbox). The code that configured it is the code that created the datasource, or set its user name, password,
+    database, host or port, or an option that chooses the connection target (\c "sslmode", \c "sslrootcert" or
+    \c "no-process-defaults"). A sandbox that permits uncontrolled APIs counts only if the code also may not read
+    external information or files (\c PO_NO_EXTERNAL_INFO, \c PO_NO_FILESYSTEM); these parse options without a sandbox
+    do not change anything. Trusted code that configured it inside \c SandboxManager::callWithSystemPolicy() or in a
+    \c SandboxManager::createSystemPolicyCall() capability for a caller in a sandbox acts as the system and does not
+    count; it sets the \c "no-process-defaults" option if the connection must not get these values. The code that
+    opens the connection does not matter, so every connection of a pool and every reconnect is made in the same way.
+    For such a connection:
+    - the user name, the database and the host must be given; otherwise \c DBI:PGSQL:OPTION-ERROR is raised, which
+      names the value that is missing, and no connection is made
+    - the password must be given if the server asks for one; otherwise \c DBI:PGSQL:OPTION-ERROR is raised
+    - an empty value is a value that is not given
+    - the port and all other options have libpq's compiled-in defaults; no client certificate is sent, and logins with
+      GSSAPI or SSPI are not made
+    - over a UNIX socket, the server must ask for a login with the password: it is not enough that it accepts the system
+      user of the process, which it reads from the socket (the login method \c peer), or every user (\c trust). The
+      connection fails with the error of libpq otherwise; a server on the same host can be reached with a password
+      login at \c 127.0.0.1. With a libpq before version 16, which cannot check that, \c DBI:PGSQL:OPTION-ERROR is
+      raised for every socket
+    - by TCP, the login method is the server's choice: a server whose \c pg_hba.conf names the method \c ident also takes
+      the system user of the process without a password, if it can ask an ident service on the host of the client
+    - what the process demands of its connections keeps holding: a value that can only make a connection stricter is
+      used, and a weaker one is not. These are \c PGSSLMODE (and \c PGREQUIRESSL), \c PGSSLMINPROTOCOLVERSION,
+      \c PGCHANNELBINDING, \c PGREQUIREAUTH (never with GSSAPI or SSPI), \c PGREQUIREPEER, and, where the resulting mode
+      is \c require or stricter, the trusted certificates and revocation lists of the process (\c PGSSLROOTCERT,
+      \c PGSSLCRL, \c PGSSLCRLDIR, or the files of the user). No error gives any of these values
+    - libpq uses no TLS over a UNIX socket, so such a connection is made without it, whatever \c PGSSLMODE and the
+      \c "sslmode" option demand
+    - the stricter one of the \c "sslmode" option and \c PGSSLMODE is used, and the trusted certificates of the
+      \c "sslrootcert" option replace those of the process with their revocation lists
+    - if one of these variables has a value that is not known, or demands a login of the process (such as
+      \c PGGSSENCMODE with \c require), no such connection can be made (\c DBI:PGSQL:OPTION-ERROR)
+    - if the \c PGSERVICE environment variable is set, no such connection can be made, as libpq then reads the service
+      file in every case (\c DBI:PGSQL:OPTION-ERROR)
+
+    libpq sends the values of the \c PGDATESTYLE, \c PGTZ and \c PGGEQO environment variables to the server as
+    settings of every session; no option prevents this.
+
+    All other connections are completed by libpq as before.
+
+    This needs a %Qore version that records the code that configured a datasource
+    (\c _QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS); with an older version, the code that opens the connection decides.
+
     @subsection pgsqlsandboxreconnect Reconnecting
 
     The driver reconnects a connection itself, without opening the datasource again: when the server closed it (the
@@ -125,9 +178,10 @@ if (exists event) {
     to the destinations checked when the connection was opened without checking the policies again.
 
     The connection is checked against the policy of the code that chose it.  In a %Qore version with DBI destination
-    options (\c QORE_HAVE_DBI_DESTINATION_OPTIONS), the driver declares that none of its options chooses the
-    connection target (\c DBI_CAP_DESTINATION_OPTIONS): code that only sets an option of a datasource that other
-    code configured has not chosen the connection, and its sandbox does not check the open.  With an older %Qore
+    options (\c QORE_HAVE_DBI_DESTINATION_OPTIONS), the driver declares which of its options choose the connection target
+    (\c DBI_CAP_DESTINATION_OPTIONS): \c "sslmode" and \c "sslrootcert", which decide what server is accepted, and
+    \c "no-process-defaults", without which libpq completes the target with values of the process. Code that only sets another option of a datasource that other code configured has
+    not chosen the connection, and its sandbox does not check the open.  With an older %Qore
     version, the setter of any option counts as code that chose the connection.
 
     @section pgsql_connection_values Connection Values in Error Messages

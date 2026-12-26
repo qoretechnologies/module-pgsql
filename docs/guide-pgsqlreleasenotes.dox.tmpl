@@ -4,7 +4,23 @@
 
     @tableofcontents
 
+    @section pgsql313 pgsql Driver Version 3.13
+    - a connection that code in a sandbox has configured uses only the values given in the datasource and none of the
+      process: libpq's environment variables and the files of the user are not used, and an error names the value that is
+      missing; over a UNIX socket, it needs a login with a password; what the process demands of its connections (TLS,
+      trusted certificates, login methods) keeps holding, also where the connection asks for less (see
+      @ref pgsqlprocessvalues)
+    - the new \c "no-process-defaults" option makes a connection in this way whoever configured it; it is an option that
+      chooses the connection target, so code in a sandbox that may only use the datasources that other code lends it
+      cannot change it (see @ref pgsqloptionsguide)
+    - passing \c NOTHING to \c "sslmode" or \c "sslrootcert" now unsets the option (while \c "" remains rejected), and
+      \c "sslmode" values requiring TLS (\c "require", \c "verify-ca", \c "verify-full") now set
+      \c gssencmode=disable on libpq 12 or later so GSSAPI encryption cannot shadow TLS enforcement (see
+      @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/9958">qore issue 9958</a>)
+
     @section pgsql312 pgsql Driver Version 3.12
+    - @ref pgsqlcapabilitiesguide "SQLStatement::describe()" reads prepared statement metadata without executing the SQL
+      (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
     - corrected reconnects after autocommit statements, the handling of failed and prepared transactions and
       @ref pgsql_commit_outcome "commit warnings" on result errors, and made \c execRaw() report encoding errors
       (<a href="https://github.com/qoretechnologies/qore/issues/9797">issue 9797</a>)

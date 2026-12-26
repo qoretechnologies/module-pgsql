@@ -39,6 +39,10 @@ class PgsqlTlsOptionsTest inherits QUnit::Test {
     constructor() : QUnit::Test("PgsqlTlsOptionsTest", "1.0", \ARGV) {
         addTestCase("driver registers sslmode and sslrootcert options", \testOptionRegistration());
         addTestCase("invalid sslmode and sslrootcert values refused", \testInvalidOptions());
+        addTestCase("NOTHING unsets sslmode and sslrootcert on closed and open datasources",
+            \testUnsetTlsOptions());
+        addTestCase("modes requiring TLS disable GSSAPI encryption (override PGGSSENCMODE)",
+            \testGssEncDisabledWhenTlsRequired());
         addTestCase("require and verify-full fail against server without TLS and never send password",
             \testNoTlsServer());
         addTestCase("sslmode option wins over PGSSLMODE, PGSERVICE, and embedded dbname params",
@@ -215,6 +219,219 @@ class PgsqlTlsOptionsTest inherits QUnit::Test {
         });
     }
 
+    #! Starts a one-shot TCP PostgreSQL v3 stand-in that refuses SSL/GSSENC ('N') and completes startup so
+    #! Datasource::open() succeeds without an external database server
+    static hash<auto> startPlainPgStandIn() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        int port = srv.getSocketInfo().port;
+        Queue done();
+        background sub () {
+            on_exit {
+                srv.close();
+                done.push(True);
+            }
+            try {
+                *Socket peer = srv.accept(FixtureTimeout);
+                if (!peer) {
+                    return;
+                }
+                on_exit {
+                    try { peer.shutdown(); } catch () {}
+                    peer.close();
+                }
+                binary hdr = peer.recvBinary(8, FixtureTimeout);
+                # Handle optional SSLRequest (80877103) or GSSENCRequest (80877104)
+                while (hdr.size() == 8 && (hdr == SslRequestPacket || hdr == <0000000804d21630>)) {
+                    peer.send("N");
+                    hdr = peer.recvBinary(8, FixtureTimeout);
+                }
+                if (hdr.size() != 8) {
+                    return;
+                }
+                int pkt_len = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+                if (pkt_len > 8) {
+                    peer.recvBinary(pkt_len - 8, FixtureTimeout);
+                }
+                code make_ps = binary sub (string k, string v) {
+                    binary body = binary(k) + <00> + binary(v) + <00>;
+                    int l = body.size() + 4;
+                    return binary("S") + binary(chr((l >> 24) & 0xff) + chr((l >> 16) & 0xff)
+                        + chr((l >> 8) & 0xff) + chr(l & 0xff)) + body;
+                };
+                binary greeting = binary("R") + <0000000800000000>
+                    + make_ps("integer_datetimes", "on")
+                    + make_ps("server_version", "16.0")
+                    + make_ps("client_encoding", "UTF8")
+                    + binary("Z") + <00000005> + binary("I");
+                peer.send(greeting);
+                while (True) {
+                    *binary mtype;
+                    try {
+                        mtype = peer.recvBinary(1, FixtureTimeout);
+                    } catch () {
+                        break;
+                    }
+                    if (!mtype || mtype == binary("X")) {
+                        break;
+                    }
+                    binary mlen_b = peer.recvBinary(4, FixtureTimeout);
+                    int mlen = ((mlen_b[0] << 24) | (mlen_b[1] << 16) | (mlen_b[2] << 8) | mlen_b[3]) - 4;
+                    if (mlen > 0) {
+                        peer.recvBinary(mlen, FixtureTimeout);
+                    }
+                    if (mtype == binary("Q")) {
+                        peer.send(binary("C") + <00000008> + binary("SET") + <00>
+                            + binary("Z") + <00000005> + binary("I"));
+                    }
+                }
+            } catch () {
+            }
+        }();
+        return {"port": port, "done": done};
+    }
+
+    #! issue #9958: NOTHING clears sslmode and sslrootcert on both closed and open datasources, while "" is still refused
+    testUnsetTlsOptions() {
+        string cert_path = tmp_dir + "/unset-ca.pem";
+        {
+            File f();
+            f.open2(cert_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("dummy-ca");
+            f.close();
+        }
+        on_exit unlink(cert_path);
+
+        hash<auto> s = startPlainPgStandIn();
+        on_exit s.done.get(FixtureTimeout);
+
+        # 1. Closed datasource: set sslmode + sslrootcert, unset both with NOTHING, then open() succeeds
+        Datasource ds({
+            "type": Driver,
+            "user": "testuser",
+            "pass": TestSecret,
+            "db": "testdb",
+            "host": "127.0.0.1",
+            "port": s.port,
+            "options": {"sslmode": "require", "sslrootcert": cert_path, "connect-timeout": 5},
+        });
+        ds.setOption("sslmode", NOTHING);
+        ds.setOption("sslrootcert", NOTHING);
+        ds.open();
+        on_exit ds.close();
+        assertEq(NOTHING, ds.getOption("sslmode"), "closed setOption('sslmode', NOTHING) cleared sslmode");
+        assertEq(NOTHING, ds.getOption("sslrootcert"), "closed setOption('sslrootcert', NOTHING) cleared sslrootcert");
+
+        # 2. Open datasource: set then unset sslmode and sslrootcert with NOTHING
+        ds.setOption("sslmode", "prefer");
+        assertEq("prefer", ds.getOption("sslmode"), "open setOption('sslmode', 'prefer') stored");
+        ds.setOption("sslmode", NOTHING);
+        assertEq(NOTHING, ds.getOption("sslmode"), "open setOption('sslmode', NOTHING) cleared sslmode");
+
+        ds.setOption("sslrootcert", cert_path);
+        assertEq(cert_path, ds.getOption("sslrootcert"), "open setOption('sslrootcert', path) stored");
+        ds.setOption("sslrootcert", NOTHING);
+        assertEq(NOTHING, ds.getOption("sslrootcert"), "open setOption('sslrootcert', NOTHING) cleared sslrootcert");
+
+        # 3. Empty string "" is still rejected on an open datasource
+        assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), ("sslmode", ""));
+        assertThrows("DBI:PGSQL-OPTION-ERROR", \ds.setOption(), ("sslrootcert", ""));
+    }
+
+    #! issue #9958: sslmode requiring TLS (require, verify-ca, verify-full) sets gssencmode=disable so libpq
+    #! does not negotiate GSSAPI encryption instead of TLS even when PGGSSENCMODE is set in the process environment
+    testGssEncDisabledWhenTlsRequired() {
+        *string old_gssenc = getenv("PGGSSENCMODE");
+        on_exit {
+            if (exists old_gssenc) {
+                setenv("PGGSSENCMODE", old_gssenc);
+            } else {
+                unsetenv("PGGSSENCMODE");
+            }
+        }
+        setenv("PGGSSENCMODE", "require");
+        foreach string mode in (("require", "verify-ca", "verify-full")) {
+            hash<auto> l = startNoTlsListener();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": mode, "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open(), NOTHING,
+                sprintf("mode=%s with PGGSSENCMODE=require fails on non-TLS server", mode));
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.connected, sprintf("mode=%s connected despite PGGSSENCMODE=require", mode));
+            assertTrue(srv_res.ssl_req, sprintf("mode=%s sent SSLRequest (not GSSENCRequest)", mode));
+            assertEq(0, srv_res.trailing_bytes, sprintf("mode=%s sent no plaintext bytes after 'N'", mode));
+        }
+
+        # no-process-defaults with sslmode=require and PGGSSENCMODE=prefer still negotiates TLS (not GSSAPI) or fails
+        {
+            setenv("PGGSSENCMODE", "prefer");
+            hash<auto> l = startNoTlsListener();
+            Datasource ds({
+                "type": Driver,
+                "user": "testuser",
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": l.port,
+                "options": {"sslmode": "require", "no-process-defaults": True, "connect-timeout": 5},
+            });
+            assertThrows("DBI:PGSQL:ERROR", \ds.open(), NOTHING,
+                "no-process-defaults with sslmode=require and PGGSSENCMODE=prefer fails on non-TLS server");
+            hash<auto> srv_res = l.result.get(FixtureTimeout);
+            assertTrue(srv_res.connected, "no-process-defaults with sslmode=require connected");
+            assertTrue(srv_res.ssl_req, "no-process-defaults with sslmode=require sent SSLRequest (not GSSENCRequest)");
+            assertEq(0, srv_res.trailing_bytes, "no-process-defaults with sslmode=require sent no plaintext bytes");
+        }
+
+        # Sandboxed code unsetting sslmode on a trusted-created datasource marks it as sandbox-configured, so it
+        # takes no value from the process (e.g. PGUSER is not used)
+        {
+            *string old_pguser = getenv("PGUSER");
+            on_exit {
+                if (exists old_pguser) {
+                    setenv("PGUSER", old_pguser);
+                } else {
+                    unsetenv("PGUSER");
+                }
+            }
+            setenv("PGUSER", "proc_user_should_not_be_used");
+            unsetenv("PGGSSENCMODE");
+            hash<auto> s = startPlainPgStandIn();
+            on_exit {
+                Socket stopper();
+                try { stopper.connect("127.0.0.1:" + s.port, 2s); } catch () {}
+                stopper.close();
+                s.done.get(FixtureTimeout);
+            }
+            Datasource ds({
+                "type": Driver,
+                "pass": TestSecret,
+                "db": "testdb",
+                "host": "127.0.0.1",
+                "port": s.port,
+                "options": {"sslmode": "prefer", "connect-timeout": 5},
+            });
+            Program sp(PO_NEW_STYLE);
+            SandboxManager sm();
+            sm.setRawDatasourcePolicy(True);
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(False);
+            sp.setSandboxManager(sm);
+            sp.parse("sub unset_ssl(Datasource d) { d.setOption(\"sslmode\", NOTHING); }", "sandbox-unset");
+            sp.callFunction("unset_ssl", ds);
+            assertThrows("DBI:PGSQL:OPTION-ERROR", "user", \ds.open(), NOTHING,
+                "sandbox unsetting sslmode prevents using PGUSER from process environment");
+        }
+    }
+
     testNoTlsServer() {
         foreach string mode in (("require", "verify-ca", "verify-full")) {
             hash<auto> l = startNoTlsListener();
@@ -245,18 +462,18 @@ class PgsqlTlsOptionsTest inherits QUnit::Test {
     }
 
     testPrecedence() {
-        *string old_sslmode = ENV.PGSSLMODE;
-        *string old_service = ENV.PGSERVICE;
-        *string old_servicefile = ENV.PGSERVICEFILE;
+        *string old_sslmode = getenv("PGSSLMODE");
+        *string old_service = getenv("PGSERVICE");
+        *string old_servicefile = getenv("PGSERVICEFILE");
         on_exit {
-            if (exists old_sslmode) { ENV.PGSSLMODE = old_sslmode; } else { delete ENV.PGSSLMODE; }
-            if (exists old_service) { ENV.PGSERVICE = old_service; } else { delete ENV.PGSERVICE; }
-            if (exists old_servicefile) { ENV.PGSERVICEFILE = old_servicefile; } else { delete ENV.PGSERVICEFILE; }
+            if (exists old_sslmode) { setenv("PGSSLMODE", old_sslmode); } else { unsetenv("PGSSLMODE"); }
+            if (exists old_service) { setenv("PGSERVICE", old_service); } else { unsetenv("PGSERVICE"); }
+            if (exists old_servicefile) { setenv("PGSERVICEFILE", old_servicefile); } else { unsetenv("PGSERVICEFILE"); }
         }
 
         # 1. Option sslmode=require wins over PGSSLMODE=disable
         {
-            ENV.PGSSLMODE = "disable";
+            setenv("PGSSLMODE", "disable");
             hash<auto> l = startNoTlsListener();
             Datasource ds({
                 "type": Driver,
@@ -276,14 +493,14 @@ class PgsqlTlsOptionsTest inherits QUnit::Test {
 
         # 2. Option sslmode=require wins over PGSERVICE with sslmode=disable
         {
-            delete ENV.PGSSLMODE;
+            unsetenv("PGSSLMODE");
             string svc_file = tmp_dir + "/pg_service.conf";
             File f();
             f.open2(svc_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
             f.write("[tls_downgrade_test]\nsslmode=disable\n");
             f.close();
-            ENV.PGSERVICEFILE = svc_file;
-            ENV.PGSERVICE = "tls_downgrade_test";
+            setenv("PGSERVICEFILE", svc_file);
+            setenv("PGSERVICE", "tls_downgrade_test");
 
             hash<auto> l = startNoTlsListener();
             Datasource ds({
@@ -300,8 +517,8 @@ class PgsqlTlsOptionsTest inherits QUnit::Test {
             assertTrue(srv_res.ssl_req, "sslmode=require overrode PGSERVICE sslmode=disable");
             assertEq(0, srv_res.trailing_bytes, "no plaintext bytes sent with PGSERVICE sslmode=disable");
             assertFalse(srv_res.saw_secret, "password not sent with PGSERVICE sslmode=disable");
-            delete ENV.PGSERVICE;
-            delete ENV.PGSERVICEFILE;
+            unsetenv("PGSERVICE");
+            unsetenv("PGSERVICEFILE");
         }
 
         # 3. Option sslmode=require cannot be lowered by embedded connection-string part in dbname
