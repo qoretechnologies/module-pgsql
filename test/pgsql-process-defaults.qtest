@@ -83,7 +83,7 @@ class LoginListener {
     public {
         #! the port of the listener
         int port;
-        #! the authentication request: 3 = clear text password, 7 = GSSAPI
+        #! the authentication request: 3 = clear text password, 7 = GSSAPI, 0 = none: the login is accepted
         int auth = 3;
         #! true if the listener offers TLS and asks for a certificate
         bool tls = False;
@@ -211,7 +211,7 @@ class LoginListener {
         client.send("R");
         client.sendi4(8);
         client.sendi4(auth);
-        if (client.recvi1(10s) == 112) {
+        if (auth && client.recvi1(10s) == 112) {
             string pass = client.recvBinary(client.recvi4(10s) - 4, 10s).toString("utf-8");
             AutoLock al(m);
             info.password = trim(pass, "\0");
@@ -306,6 +306,7 @@ class PgsqlProcessDefaultsTest inherits QUnit::Test {
         addTestCase("the TLS options of the connection", \testOwnTls());
         addTestCase("login methods that the process demands", \testDemandAuth());
         addTestCase("the server's user that the process demands", \testDemandPeer());
+        addTestCase("a server that reads the user from the socket", \testSocketUser());
         addTestCase("Kerberos", \testKerberos());
         addTestCase("empty values", \testEmpty());
         addTestCase("the code that configured the connection decides", \testDecision());
@@ -963,6 +964,71 @@ hash<string, string> sub use(Datasource ds) {
             assertNothing(info.password, kind);
             unsetenv("PGREQUIREPEER");
         }
+    }
+
+    #! a server that accepts the system user of the process, or everybody, asks for nothing
+    /** The listener accepts the login and then ends the connection with an error, which is seen only if the client
+        library accepted that nothing was asked for.
+    */
+    testSocketUser() {
+        const string Accepted = "refused by the listener";
+        # a port that nothing else uses, so that the socket is the only server at it
+        Socket unused();
+        unused.bindINET("127.0.0.1", 0);
+        int port = unused.getSocketInfo().port;
+        LoginListener local(dir.path, port, True);
+        on_exit {
+            local.stop();
+            unlink(sprintf("%s/.s.PGSQL.%d", dir.path, port));
+        }
+        hash<auto> c = config({"host": dir.path, "port": port});
+        hash<auto> own = c + {"options": {"no-process-defaults": True}};
+        Program host = getProgram("host");
+        # the way that a connection is opened: if it needs a login
+        hash<string, code> ways = {
+            "sandboxed": hash<string, string> sub () { return getProgram("sandboxed").callFunction("open", c); },
+            "restricted": hash<string, string> sub () { return getProgram("restricted").callFunction("open", c); },
+            "option": hash<string, string> sub () { return host.callFunction("open", own); },
+            # the socket is the second host of a list; the first one does not answer
+            "list": hash<string, string> sub () {
+                return host.callFunction("open", own + {"host": "127.0.0.1," + dir.path});
+            },
+        };
+        foreach *string value in ((NOTHING, "!md5", "none,password", "password")) {
+            if (value) {
+                setenv("PGREQUIREAUTH", value);
+            }
+            foreach hash<auto> i in (ways.pairIterator()) {
+                string label = sprintf("%s, PGREQUIREAUTH=%s: ", i.key, value ?? "");
+                local.auth = 0;
+                hash<string, string> ex = i.value();
+                assertGt(0, local.take().connections, label);
+                assertNeq("NONE", ex.err, label);
+                assertNRegex(Accepted, ex.desc, label);
+                assertRegex("authentication", ex.desc, label);
+                # a login with the password is made
+                local.auth = 3;
+                ex = i.value();
+                assertEq("own-pass", local.take().password, label + ex.desc);
+                assertRegex(Accepted, ex.desc, label);
+            }
+        }
+        # nothing is left of what the process demands
+        setenv("PGREQUIREAUTH", "none");
+        foreach hash<auto> i in (ways.pairIterator()) {
+            hash<string, string> ex = i.value();
+            assertEq("DBI:PGSQL:OPTION-ERROR", ex.err, i.key + ex.desc);
+            assertRegex("PGREQUIREAUTH", ex.desc, i.key);
+            assertEq(0, local.take().connections, i.key);
+        }
+        unsetenv("PGREQUIREAUTH");
+        # a connection that can use the values of the process is not changed, and neither is one by TCP
+        local.auth = 0;
+        assertRegex(Accepted, host.callFunction("open", c).desc);
+        assertRegex(Accepted, getProgram("no-files").callFunction("open", c).desc);
+        listener.auth = 0;
+        assertRegex(Accepted, host.callFunction("open", config({"options": {"no-process-defaults": True}})).desc);
+        assertRegex(Accepted, getProgram("sandboxed").callFunction("open", config()).desc);
     }
 
     testKerberos() {

@@ -131,6 +131,11 @@ if (exists event) {
     - an empty value is a value that is not given
     - the port and all other options have libpq's compiled-in defaults; no client certificate is sent, and logins with
       GSSAPI or SSPI are not made
+    - over a UNIX socket, the server must ask for a login with the password: it is not enough that it accepts the system
+      user of the process, which it reads from the socket (the login method \c peer), or every user (\c trust). The
+      connection fails with the error of libpq otherwise; a server on the same host can be reached with a password
+      login at \c 127.0.0.1. With a libpq before version 16, which cannot check that, \c DBI:PGSQL:OPTION-ERROR is
+      raised for every socket
     - what the process demands of its connections keeps holding: a value that can only make a connection stricter is
       used, and a weaker one is not. These are \c PGSSLMODE (and \c PGREQUIRESSL), \c PGSSLMINPROTOCOLVERSION,
       \c PGCHANNELBINDING, \c PGREQUIREAUTH (never with GSSAPI or SSPI), \c PGREQUIREPEER, and, where the resulting mode

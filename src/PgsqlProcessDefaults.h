@@ -185,10 +185,10 @@ static inline bool is_sandboxed_chooser(const QoreDatasourceConnectChoosers& cho
 static inline int check_chooser(const Datasource* ds, bool& host_values, ExceptionSink* xsink) {
     host_values = false;
     {
-        // the code that configured the connection can also say so
-        ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
+        // the code that configured the connection can also say so; Datasource::getOptionHash() has another form when
+        // the datasource is open, as it is when the driver connects again
         bool on;
-        if (wants_no_process_defaults(*opts, on, xsink)) {
+        if (wants_no_process_defaults(ds->getConnectOptions(), on, xsink)) {
             return -1;
         }
         if (on) {
@@ -257,6 +257,8 @@ public:
         @return 0 for OK, -1 if an exception was raised
     */
     int init(const PQconninfoOption* options, ExceptionSink* xsink) {
+        socket = is_socket(getOwn(options, "host"), getOwn(options, "hostaddr"));
+        bool have_auth = false;
         // trusted certificates of the connection replace those of the process and their revocation lists
         const char* own_root = getOwn(options, "sslrootcert");
         const char* root = own_root ? own_root : get("PGSSLROOTCERT");
@@ -310,6 +312,7 @@ public:
                     return raiseImpossible("PGGSSENCMODE", xsink);
                 }
             } else if (!strcmp(p->keyword, "require_auth")) {
+                have_auth = true;
                 if (setAuth(get("PGREQUIREAUTH"), xsink)) {
                     return -1;
                 }
@@ -319,6 +322,14 @@ public:
                     values[p->keyword] = v;
                 }
             }
+        }
+        // over a local socket, a server can accept the system user of the process, which it reads from the socket, as
+        // the login; client libraries before PostgreSQL 16 cannot demand another one
+        if (socket && !have_auth) {
+            xsink->raiseException("DBI:PGSQL:OPTION-ERROR", "a connection that cannot use the defaults of the process "
+                "cannot be made to a local socket with this version of the PostgreSQL client library: give the "
+                "address 127.0.0.1 as the host");
+            return -1;
         }
         // libpq verifies the server's certificate if there are trusted ones, also with "require"
         if (!own_root && (mode >= SslModeRequire || system)) {
@@ -387,9 +398,41 @@ private:
     // login methods; the first two need the login of the process
     static inline const words_t Methods = {"gss", "sspi", "password", "md5", "scram-sha-256", "oauth", "none"};
     static constexpr size_t NumProcessMethods = 2;
+    // no login at all: the server asked for nothing
+    static constexpr size_t MethodNone = 6;
 
     // the values to use; an empty one means that the option is left out
     std::map<std::string, std::string> values;
+
+    // true if the connection can be made to a local socket
+    bool socket = false;
+
+    // returns true if libpq can use a local socket for the lists of hosts and addresses: for a path or an abstract
+    // name, or for an element without a value, unless it has an address
+    static bool is_socket(const char* host, const char* hostaddr) {
+        auto split = [](const char* v) {
+            std::vector<std::string> rv(1);
+            for (; v && *v; ++v) {
+                if (*v == ',') {
+                    rv.emplace_back();
+                } else {
+                    rv.back() += *v;
+                }
+            }
+            return rv;
+        };
+        std::vector<std::string> hosts = split(host);
+        std::vector<std::string> addrs = split(hostaddr);
+        for (size_t i = 0; i < std::max(hosts.size(), addrs.size()); ++i) {
+            if (i < addrs.size() && !addrs[i].empty()) {
+                continue;
+            }
+            if (i >= hosts.size() || hosts[i].empty() || hosts[i][0] == '/' || hosts[i][0] == '@') {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // returns the value of a variable that is set and not empty
     static const char* get(const char* var) {
@@ -452,6 +495,9 @@ private:
     // the login methods that the process demands, without those that need the login of the process
     int setAuth(const char* v, ExceptionSink* xsink) {
         if (!v) {
+            if (socket) {
+                values["require_auth"] = "!gss,!sspi,!none";
+            }
             return 0;
         }
         std::vector<bool> given(Methods.size());
@@ -471,8 +517,8 @@ private:
         }
         std::string rv;
         for (size_t i = 0; i < Methods.size(); ++i) {
-            // the methods of the process are always excluded
-            if (i < NumProcessMethods ? negated : given[i]) {
+            // the methods of the process are always excluded, and over a local socket a connection without a login
+            if (i < NumProcessMethods || (socket && i == MethodNone) ? negated : given[i]) {
                 rv += rv.empty() ? "" : ",";
                 rv += negated ? "!" : "";
                 rv += Methods[i];
