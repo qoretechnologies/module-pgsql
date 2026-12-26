@@ -6423,18 +6423,22 @@ int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink
 // Use the unnamed statement so there is no server-side name to manage. The next parse replaces it.
 // Both requests use the same timeout, cancellation and transaction tracking as an ordinary query.
 int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
-    if (do_parse && parse(sql, targs, xsink)) {
+    // parse() rewrites markers and collects parameters. A failed describe leaves the original statement
+    // open, so keep both the SQL and the parameter buffers local to this attempt.
+    QoreString text(*sql);
+    QorePgsqlPreparedStatement attempt(conn->getDs());
+    if (do_parse && attempt.parse(&text, targs, xsink)) {
         return -1;
     }
     using Request = QorePGConnection::Request;
     for (Request request : {Request::Prepare, Request::Describe}) {
-        res = conn->execQuery(sql->c_str(), nParams, paramTypes, nullptr, nullptr, nullptr, 0, xsink, request);
-        if (*xsink || conn->raiseIfLostInTransaction(res, xsink) || conn->checkResult(res, xsink)) {
+        std::unique_ptr<PGresult, decltype(&PQclear)> result(conn->execQuery(text.c_str(), attempt.nParams,
+            attempt.paramTypes, nullptr, nullptr, nullptr, 0, xsink, request), PQclear);
+        if (*xsink || conn->raiseIfLostInTransaction(result.get(), xsink) || conn->checkResult(result.get(), xsink)) {
             return -1;
         }
-        if (request == Request::Prepare) {
-            PQclear(res);
-            res = nullptr;
+        if (request == Request::Describe) {
+            res = result.release();
         }
     }
     return 0;

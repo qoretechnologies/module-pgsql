@@ -44,13 +44,27 @@ class PreparedDescriptionTest inherits QUnit::Test {
         assertEq(("id",), keys stmt.describe());
         stmt.exec();
         assertEq(42, stmt.fetchRows(-1)[0].id);
-        bool failed = False;
-        try {
-            stmt.prepare("select missing_column from c1_describe_test");
-            stmt.describe();
-        } catch (hash<ExceptionInfo> ex) {
-            failed = True;
-        }
-        assertTrue(failed);
+
+        # Each failed server request must leave the statement available for another attempt.
+        stmt.rollback();
+        ds.setAutoCommit(True);
+        stmt.prepare("select missing_column");
+        assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
+        assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
+        stmt.prepare("select missing_column where 1 = %v", 1);
+        assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
+        assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
+        stmt.prepare("select 42 as id where 1 = %v", 1);
+        assertEq(("id",), keys stmt.describe());
+        stmt.exec();
+        assertEq(42, stmt.fetchRows(-1)[0].id);
+
+        # Rebinding after a server error must also replace the numeric marker in the original SQL.
+        stmt.prepare("select %v::integer as id order by %d", 3, 2);
+        assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
+        stmt.bind(42, 1);
+        assertEq(("id",), keys stmt.describe());
+        stmt.exec();
+        assertEq(42, stmt.fetchRows(-1)[0].id);
     }
 }
