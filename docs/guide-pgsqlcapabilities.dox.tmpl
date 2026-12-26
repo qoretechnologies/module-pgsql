@@ -35,6 +35,10 @@
     Statement result metadata is available through @ref Qore::SQL::SQLStatement::describe() "SQLStatement::describe()". This is separate from
     datasource-level @ref Qore::SQL::Datasource::describe() "Datasource::describe()" and its @ref Qore::SQL::DBI_CAP_HAS_DESCRIBE "DBI_CAP_HAS_DESCRIBE" flag.
 
+    PostgreSQL describes an unnamed prepared statement. For unbound parameters, the server must be able
+    to infer their types from the SQL, for example from an explicit cast.
+    Calling \c describe() leaves execution to the caller and returns an empty hash for SQL without result columns.
+
     @section pgsqlcapabilitiescolumnar Columnar Results
 
     When built against a %Qore library with columnar DBI support, the driver implements
