@@ -136,11 +136,15 @@ if (exists event) {
       connection fails with the error of libpq otherwise; a server on the same host can be reached with a password
       login at \c 127.0.0.1. With a libpq before version 16, which cannot check that, \c DBI:PGSQL:OPTION-ERROR is
       raised for every socket
+    - by TCP, the login method is the server's choice: a server whose \c pg_hba.conf names the method \c ident also takes
+      the system user of the process without a password, if it can ask an ident service on the host of the client
     - what the process demands of its connections keeps holding: a value that can only make a connection stricter is
       used, and a weaker one is not. These are \c PGSSLMODE (and \c PGREQUIRESSL), \c PGSSLMINPROTOCOLVERSION,
       \c PGCHANNELBINDING, \c PGREQUIREAUTH (never with GSSAPI or SSPI), \c PGREQUIREPEER, and, where the resulting mode
       is \c require or stricter, the trusted certificates and revocation lists of the process (\c PGSSLROOTCERT,
       \c PGSSLCRL, \c PGSSLCRLDIR, or the files of the user). No error gives any of these values
+    - libpq uses no TLS over a UNIX socket, so such a connection is made without it, whatever \c PGSSLMODE and the
+      \c "sslmode" option demand
     - the stricter one of the \c "sslmode" option and \c PGSSLMODE is used, and the trusted certificates of the
       \c "sslrootcert" option replace those of the process with their revocation lists
     - if one of these variables has a value that is not known, or demands a login of the process (such as
