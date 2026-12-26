@@ -1067,6 +1067,8 @@ public:
     */
     DLLLOCAL int checkStandbyReadOnly(const PGresult* res, ExceptionSink* xsink);
 
+    enum class Request { Execute, Prepare, Describe };
+
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
     /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
         connection is found lost by a send and a transaction was open before it (the server's own report of the last
@@ -1074,11 +1076,11 @@ public:
         later statement runs in autocommit mode on the connection that is reset afterwards (qore#9602)
     */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request = Request::Execute);
 
     //! the send itself of execQuery(), which records nothing
     DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request);
 
     //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
     //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
@@ -1476,6 +1478,7 @@ public:
     // returns 0 for OK, -1 for error
     DLLLOCAL int prepare(const QoreString& sql, const QoreListNode* args, bool n_parse, ExceptionSink* xsink);
     DLLLOCAL int bind(const QoreListNode& l, ExceptionSink* xsink);
+    DLLLOCAL int execDescribe(ExceptionSink* xsink);
     DLLLOCAL int exec(ExceptionSink* xsink);
     DLLLOCAL QoreHashNode* fetchRow(ExceptionSink* xsink);
     DLLLOCAL QoreListNode* fetchRows(int rows, ExceptionSink* xsink);

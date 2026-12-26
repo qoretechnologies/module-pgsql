@@ -3796,10 +3796,10 @@ static bool pgsql_interrupt_query(PGconn* pc, bool flushed) {
 #endif
 
 PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
-    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink);
+    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink, request);
     rememberStatus();
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
@@ -3839,7 +3839,7 @@ private:
 };
 
 PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
     command_sent = false;
     if (!pc) {
         xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
@@ -3852,6 +3852,12 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
 #ifndef _QORE_HAS_CANCELLABLE_POLL
     QorePGCancelHelper cancel(pc);
     command_sent = PQstatus(pc) == CONNECTION_OK && PQtransactionStatus(pc) != PQTRANS_ACTIVE;
+    if (request == Request::Prepare) {
+        return PQprepare(pc, "", sql, nparams, types);
+    }
+    if (request == Request::Describe) {
+        return PQdescribePrepared(pc, "");
+    }
     return nparams < 0 ? PQexec(pc, sql)
         : PQexecParams(pc, sql, nparams, types, values, lengths, formats, result_format);
 #else
@@ -3873,8 +3879,15 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
             }
         }
     } restore{pc, blocking};
-    int sent = nparams < 0 ? PQsendQuery(pc, sql)
-        : PQsendQueryParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    int sent;
+    if (request == Request::Prepare) {
+        sent = PQsendPrepare(pc, "", sql, nparams, types);
+    } else if (request == Request::Describe) {
+        sent = PQsendDescribePrepared(pc, "");
+    } else {
+        sent = nparams < 0 ? PQsendQuery(pc, sql)
+            : PQsendQueryParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    }
     if (!sent) {
         return nullptr;
     }
@@ -6404,6 +6417,26 @@ int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink
     }
 
     targs = l.listRefSelf();
+    return 0;
+}
+
+// Use the unnamed statement so there is no server-side name to manage. The next parse replaces it.
+// Both requests use the same timeout, cancellation and transaction tracking as an ordinary query.
+int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
+    if (do_parse && parse(sql, targs, xsink)) {
+        return -1;
+    }
+    using Request = QorePGConnection::Request;
+    for (Request request : {Request::Prepare, Request::Describe}) {
+        res = conn->execQuery(sql->c_str(), nParams, paramTypes, nullptr, nullptr, nullptr, 0, xsink, request);
+        if (*xsink || conn->raiseIfLostInTransaction(res, xsink) || conn->checkResult(res, xsink)) {
+            return -1;
+        }
+        if (request == Request::Prepare) {
+            PQclear(res);
+            res = nullptr;
+        }
+    }
     return 0;
 }
 

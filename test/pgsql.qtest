@@ -1726,8 +1726,10 @@ class PgsqlTest inherits QUnit::Test {
         {
             SQLStatement stmt(db);
             stmt.prepare("SELECT embedding FROM vector_test WHERE id = 1");
+            hash<auto> prepared = stmt.describe();
             stmt.exec();
             hash<auto> desc = stmt.describe();
+            assertEq(prepared, desc);
             assertEq("vector", desc.embedding.native_type);
             assertEq(NT_LIST, desc.embedding.type);
         }
@@ -1785,8 +1787,10 @@ class PgsqlTest inherits QUnit::Test {
         {
             SQLStatement stmt(db);
             stmt.prepare("SELECT embedding_hv FROM vector_test WHERE id = 1");
+            hash<auto> prepared = stmt.describe();
             stmt.exec();
             hash<auto> desc = stmt.describe();
+            assertEq(prepared, desc);
             assertEq("halfvec", desc.embedding_hv.native_type);
             assertEq(NT_LIST, desc.embedding_hv.type);
         }

@@ -5,6 +5,8 @@
     @tableofcontents
 
     @section pgsql312 pgsql Driver Version 3.12
+    - @ref pgsqlcapabilitiesguide "SQLStatement::describe()" reads prepared statement metadata without executing the SQL
+      (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
     - corrected reconnects after autocommit statements, the handling of failed and prepared transactions and
       @ref pgsql_commit_outcome "commit warnings" on result errors, and made \c execRaw() report encoding errors
       (<a href="https://github.com/qoretechnologies/qore/issues/9797">issue 9797</a>)

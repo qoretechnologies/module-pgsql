@@ -740,6 +740,14 @@ static int pgsql_stmt_exec(SQLStatement* stmt, ExceptionSink* xsink) {
    return bg->exec(xsink);
 }
 
+static int pgsql_stmt_exec_describe(SQLStatement* stmt, ExceptionSink* xsink) {
+   QorePGAbortGuard abort_guard(stmt->getDatasource(), xsink);
+   QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement* )stmt->getPrivateData();
+   assert(bg);
+
+   return bg->execDescribe(xsink);
+}
+
 static int pgsql_stmt_define(SQLStatement* stmt, ExceptionSink* xsink) {
    // define is a noop in the pgsql driver
    return 0;
@@ -898,6 +906,7 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     methods.add(QDBI_METHOD_STMT_BIND_PLACEHOLDERS, pgsql_stmt_bind_placeholders);
     methods.add(QDBI_METHOD_STMT_BIND_VALUES, pgsql_stmt_bind_values);
     methods.add(QDBI_METHOD_STMT_EXEC, pgsql_stmt_exec);
+    methods.add(QDBI_METHOD_STMT_EXEC_DESCRIBE, pgsql_stmt_exec_describe);
     methods.add(QDBI_METHOD_STMT_DEFINE, pgsql_stmt_define);
     methods.add(QDBI_METHOD_STMT_FETCH_ROW, pgsql_stmt_fetch_row);
     methods.add(QDBI_METHOD_STMT_FETCH_ROWS, pgsql_stmt_fetch_rows);
