@@ -2035,10 +2035,9 @@ QoreHashNode* QorePgsqlStatement::getOutputHash(ExceptionSink* xsink, bool cols,
     //printd(5, "QorePgsqlStatement::getOutputHash() num_columns: %d num_rows: %d\n", num_columns, PQntuples(res));
 
     int i = start ? *start : 0;
-    maxrows += i;
 
     int nt = PQntuples(res);
-    int max = maxrows < 0 ? nt : (maxrows > nt ? nt : maxrows);
+    int max = maxrows < 0 ? nt : (i + maxrows > nt ? nt : i + maxrows);
 
     strvec_t cvec;
 
@@ -2343,10 +2342,9 @@ QoreListNode* QorePgsqlStatement::getOutputList(ExceptionSink *xsink, int* start
     printd(5, "QorePgsqlStatement::getOutputList() num_columns: %d num_rows: %d\n", num_columns, PQntuples(res));
 
     int i = start ? *start : 0;
-    maxrows += i;
 
     int nt = PQntuples(res);
-    int max = maxrows < 0 ? nt : (maxrows > nt ? nt : maxrows);
+    int max = maxrows < 0 ? nt : (i + maxrows > nt ? nt : i + maxrows);
 
     for (; i < max; ++i) {
         // Check for interrupt periodically during fetch (every 100 rows)
@@ -3708,6 +3706,19 @@ bool QorePgsqlStatement::isKnownType(Oid oid) const {
     return conn->getExtensionArrayDataFunc(oid, ext_elem_oid, ext_arr_func);
 }
 
+bool QorePgsqlStatement::needsServerFollowup() const {
+    if (!res) {
+        return false;
+    }
+    for (int i = 0, e = PQnfields(res); i < e; ++i) {
+        Oid oid = PQftype(res, i);
+        if (oid == CASHOID || oid == QPGT_MONEYARRAYOID || !isKnownType(oid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int qpg_append_char_checked(std::string& out, char c, size_t max_len, ExceptionSink* xsink) {
     if (out.size() >= max_len) {
         xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
@@ -4601,14 +4612,38 @@ static bool qpg_append_result_rows(std::unique_ptr<PGresult, decltype(&PQclear)>
     return true;
 }
 
+//! Creates a new modifiable PGRES_TUPLES_OK PGresult containing rows [start_row, PQntuples(src)) of src
+static PGresult* qpg_copy_result_slice(const PGresult* src, int start_row) {
+    std::unique_ptr<PGresult, decltype(&PQclear)> copy(PQcopyResult(src, PG_COPYRES_ATTRS), PQclear);
+    if (!copy) {
+        return nullptr;
+    }
+    int nr = PQntuples(src);
+    int ncols = PQnfields(src);
+    int dst_row = 0;
+    for (int r = start_row; r < nr; ++r) {
+        for (int c = 0; c < ncols; ++c) {
+            int len = PQgetisnull(src, r, c) ? -1 : PQgetlength(src, r, c);
+            char* val = len < 0 ? nullptr : PQgetvalue(src, r, c);
+            if (!PQsetvalue(copy.get(), dst_row, c, val, len)) {
+                return nullptr;
+            }
+        }
+        ++dst_row;
+    }
+    return copy.release();
+}
+
 PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
-        bool enforce_size_limit, int* out_cmd_tuples) {
+        bool enforce_size_limit, int* out_cmd_tuples, QorePgsqlPreparedStatement* stream_stmt) {
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
     PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink, request,
-        enforce_size_limit, out_cmd_tuples);
-    rememberStatus();
+        enforce_size_limit, out_cmd_tuples, stream_stmt);
+    if (!active_stream) {
+        rememberStatus();
+    }
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
         // caller ends the transaction (a statement that resets the connection decides its own outcome, see
@@ -4646,12 +4681,211 @@ private:
     const bool saved;
 };
 
+PGresult* QorePGConnection::getNextStreamResult(ExceptionSink* xsink) {
+    if (!pc) {
+        if (!*xsink) {
+            xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed; "
+                "close and reopen the datasource before issuing another command");
+        }
+        return nullptr;
+    }
+    if (*xsink || qore_check_cancel(xsink, "reading PostgreSQL query results")) {
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+        if (PQtransactionStatus(pc) == PQTRANS_ACTIVE && !pgsql_interrupt_query(pc, true)) {
+            PQfinish(pc);
+            pc = nullptr;
+        }
+#endif
+        return nullptr;
+    }
+#ifndef _QORE_HAS_CANCELLABLE_POLL
+    return PQgetResult(pc);
+#else
+    const int timeout_ms = opt_query_timeout > 0 ? opt_query_timeout : (limit_wait ? QpgWaitLimit::Ms : 0);
+    int64 deadline = timeout_ms ? q_clock_getmicros_monotonic() / 1000 + timeout_ms : -1;
+    bool blocking = !PQisnonblocking(pc);
+    if (blocking && PQsetnonblocking(pc, 1)) {
+        if (PQtransactionStatus(pc) == PQTRANS_ACTIVE && !pgsql_interrupt_query(pc, true)) {
+            PQfinish(pc);
+            pc = nullptr;
+        }
+        xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "failed to set non-blocking mode on PostgreSQL socket");
+        return nullptr;
+    }
+    struct RestoreBlocking {
+        PGconn*& pc;
+        bool restore;
+        ~RestoreBlocking() {
+            if (restore && pc) {
+                PQsetnonblocking(pc, 0);
+            }
+        }
+    } restore{pc, blocking};
+
+    for (;;) {
+        if (!PQisBusy(pc)) {
+            return PQgetResult(pc);
+        }
+        int events = pgsql_wait_socket(PQsocket(pc), POLLIN, deadline, xsink);
+        if (events <= 0) {
+            if (!*xsink) {
+                if (!events) {
+                    xsink->raiseException("DBI:PGSQL:QUERY-TIMEOUT", "PostgreSQL query exceeded %d milliseconds",
+                        timeout_ms);
+                } else {
+                    xsink->raiseErrnoException("DBI:PGSQL:ERROR", errno, "waiting for PostgreSQL");
+                }
+            }
+            if (!pgsql_interrupt_query(pc, true)) {
+                PQfinish(pc);
+                pc = nullptr;
+            }
+            return nullptr;
+        }
+        if ((events & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) && !PQconsumeInput(pc)) {
+            PGresult* r = PQgetResult(pc);
+            if (r) {
+                return r;
+            }
+            if (wasInTransaction(serverInTransaction())) {
+                tx_lost = true;
+            }
+            doLostConnectionError(wasInTransaction(serverInTransaction()), nullptr, xsink);
+            return nullptr;
+        }
+    }
+#endif
+}
+
+PGresult* QorePGConnection::drainStreamRemaining(ExceptionSink* xsink) {
+    PGresult* trailing_err = nullptr;
+    while (pc) {
+        PGresult* rem = getNextStreamResult(xsink);
+        if (*xsink) {
+            if (rem) {
+                PQclear(rem);
+            }
+            if (trailing_err) {
+                PQclear(trailing_err);
+                trailing_err = nullptr;
+            }
+            return nullptr;
+        }
+        if (!rem) {
+            break;
+        }
+        if (!trailing_err && PQresultStatus(rem) == PGRES_FATAL_ERROR) {
+            trailing_err = rem;
+        } else {
+            PQclear(rem);
+        }
+    }
+    return trailing_err;
+}
+
+int QorePGConnection::materializeActiveStream(ExceptionSink* xsink) {
+    if (!active_stream) {
+        return 0;
+    }
+    QorePgsqlPreparedStatement* s = active_stream;
+    return s->materializeStream(xsink);
+}
+
+void QorePGConnection::closeActiveStream(QorePgsqlPreparedStatement* stmt, bool in_tx) {
+    if (active_stream != stmt) {
+        return;
+    }
+    active_stream = nullptr;
+    if (!pc) {
+        return;
+    }
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+    if (in_tx) {
+        // Inside an open transaction: drain and discard remaining rows WITHOUT cancelling so the transaction
+        // stays usable (cancelling a query in PostgreSQL aborts the enclosing transaction)
+        const int timeout_ms = opt_query_timeout > 0 ? opt_query_timeout : (limit_wait ? QpgWaitLimit::Ms : 0);
+        int64 deadline = timeout_ms ? q_clock_getmicros_monotonic() / 1000 + timeout_ms : -1;
+        bool blocking = !PQisnonblocking(pc);
+        if (blocking) {
+            PQsetnonblocking(pc, 1);
+        }
+        bool drained = false;
+        ExceptionSink drain_xsink;
+        for (;;) {
+            while (!PQisBusy(pc)) {
+                PGresult* r = PQgetResult(pc);
+                if (!r) {
+                    drained = true;
+                    break;
+                }
+                PQclear(r);
+            }
+            if (drained) {
+                break;
+            }
+            int events = pgsql_wait_socket(PQsocket(pc), POLLIN, deadline, &drain_xsink);
+            if (events <= 0 || !PQconsumeInput(pc)) {
+                break;
+            }
+        }
+        drain_xsink.clear();
+        if (blocking && pc) {
+            PQsetnonblocking(pc, 0);
+        }
+        if (!drained && pc) {
+            if (!pgsql_interrupt_query(pc, true)) {
+                PQfinish(pc);
+                pc = nullptr;
+            }
+        }
+    } else {
+        if (!pgsql_interrupt_query(pc, true)) {
+            PQfinish(pc);
+            pc = nullptr;
+        }
+    }
+#else
+    while (PGresult* r = PQgetResult(pc)) {
+        PQclear(r);
+    }
+#endif
+    rememberStatus();
+}
+
+void QorePGConnection::abortActiveStream(QorePgsqlPreparedStatement* stmt) {
+    if (stmt) {
+        stmt->detachStream();
+    }
+    if (active_stream == stmt) {
+        active_stream = nullptr;
+    }
+    if (!pc) {
+        return;
+    }
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+    if (PQtransactionStatus(pc) == PQTRANS_ACTIVE && !pgsql_interrupt_query(pc, true)) {
+        PQfinish(pc);
+        pc = nullptr;
+    }
+#else
+    while (PGresult* r = PQgetResult(pc)) {
+        PQclear(r);
+    }
+#endif
+    rememberStatus();
+}
+
 PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
-        bool enforce_size_limit, int* out_cmd_tuples) {
+        bool enforce_size_limit, int* out_cmd_tuples, QorePgsqlPreparedStatement* stream_stmt) {
     command_sent = false;
     if (out_cmd_tuples) {
         *out_cmd_tuples = -1;
+    }
+    if (active_stream) {
+        if (materializeActiveStream(xsink)) {
+            return nullptr;
+        }
     }
     if (!pc) {
         xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
@@ -4662,6 +4896,12 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
         return nullptr;
     }
     const bool enforce_limit = (enforce_size_limit && opt_max_response_size > 0 && request == Request::Execute);
+#if defined(_QORE_HAS_CANCELLABLE_POLL) && (defined(HAVE_PQSETCHUNKEDROWSMODE) || defined(HAVE_PQSETSINGLEROWMODE))
+    const bool want_stream = (stream_stmt != nullptr && opt_stream_rows > 0 && request == Request::Execute);
+#else
+    const bool want_stream = false;
+    (void)stream_stmt;
+#endif
 #ifndef _QORE_HAS_CANCELLABLE_POLL
     QorePGCancelHelper cancel(pc);
     command_sent = PQstatus(pc) == CONNECTION_OK && PQtransactionStatus(pc) != PQTRANS_ACTIVE;
@@ -4714,7 +4954,14 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
         return nullptr;
     }
 
-    if (enforce_limit) {
+    if (want_stream) {
+#ifdef HAVE_PQSETCHUNKEDROWSMODE
+        int chunk_rows = enforce_limit ? 1 : opt_stream_rows;
+        PQsetChunkedRowsMode(pc, chunk_rows);
+#elif defined(HAVE_PQSETSINGLEROWMODE)
+        PQsetSingleRowMode(pc);
+#endif
+    } else if (enforce_limit) {
 #ifdef HAVE_PQSETCHUNKEDROWSMODE
         PQsetChunkedRowsMode(pc, 1);
 #elif defined(HAVE_PQSETSINGLEROWMODE)
@@ -4722,6 +4969,7 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
 #endif
     }
 
+    const bool tx_before_send = wasInTransaction(serverInTransaction());
     std::unique_ptr<PGresult, decltype(&PQclear)> last(nullptr, PQclear);
     std::unique_ptr<PGresult, decltype(&PQclear)> collected(nullptr, PQclear);
     uint64_t received_bytes = 0;
@@ -4741,9 +4989,9 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
                 return last.release();
             }
             auto status = PQresultStatus(result);
-            if (enforce_limit && qpg_is_chunk_status(status)) {
+            if ((want_stream || enforce_limit) && qpg_is_chunk_status(status)) {
                 received_bytes += qpg_result_bytes(result);
-                if (received_bytes > static_cast<uint64_t>(opt_max_response_size)) {
+                if (enforce_limit && received_bytes > static_cast<uint64_t>(opt_max_response_size)) {
                     PQclear(result);
                     collected.reset();
                     last.reset();
@@ -4759,6 +5007,27 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
                 if (statement_finished) {
                     collected.reset();
                     statement_finished = false;
+                }
+                if (want_stream) {
+                    int nr = PQntuples(result);
+                    if (nr > 0) {
+                        if (out_cmd_tuples) {
+                            const char* ct = PQcmdTuples(result);
+                            if (ct && *ct) {
+                                *out_cmd_tuples = atoi(ct);
+                            }
+                        }
+                        stream_stmt->beginStream(received_bytes, nr, tx_before_send);
+                        return result;
+                    }
+                    PQclear(result);
+                    continue;
+                }
+                if (out_cmd_tuples) {
+                    const char* ct = PQcmdTuples(result);
+                    if (ct && *ct) {
+                        *out_cmd_tuples = atoi(ct);
+                    }
                 }
                 if (!qpg_append_result_rows(collected, result)) {
                     PQclear(result);
@@ -4797,7 +5066,11 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
                 if (collected) {
                     if (out_cmd_tuples) {
                         const char* ct = PQcmdTuples(result);
-                        *out_cmd_tuples = (ct && *ct) ? atoi(ct) : 0;
+                        if (ct && *ct) {
+                            *out_cmd_tuples = atoi(ct);
+                        } else if (*out_cmd_tuples < 0) {
+                            *out_cmd_tuples = 0;
+                        }
                     }
                     PQclear(result);
                     last = std::move(collected);
@@ -4967,13 +5240,14 @@ static QpgTxControl qpg_classify_tx_control_sql(const char* sql) {
     return QpgTxControl::None;
 }
 
-int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl) {
+int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl,
+        QorePgsqlPreparedStatement* stream_stmt) {
     if (tx_ctrl == QpgTxControl::None) {
         tx_ctrl = qpg_classify_tx_control_sql(sql);
     }
     result_committed = false;
     bool outcome_unknown = false;
-    int rc = execCommand(sql, xsink, tx_ctrl, outcome_unknown);
+    int rc = execCommand(sql, xsink, tx_ctrl, outcome_unknown, stream_stmt);
     if (rc && outcome_unknown) {
         recordCommitted();
         QorePGConnection::markCommitOutcomeUnknown(xsink);
@@ -4984,7 +5258,7 @@ int QorePgsqlStatement::execIntern(const char* sql, ExceptionSink* xsink, QpgTxC
 }
 
 int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl,
-        bool& outcome_unknown) {
+        bool& outcome_unknown, QorePgsqlPreparedStatement* stream_stmt) {
     assert(!res);
     //printd(5, "QorePgsqlStatement::execCommand() this: %p sql: %s nParams: %d\n", this, sql, nParams);
 
@@ -5011,6 +5285,16 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
         }
     }
 
+    // Finish or abort any active stream BEFORE reading server_tx and statementCommits(), because while a stream is
+    // open libpq reports PQTRANS_ACTIVE rather than PQTRANS_IDLE / PQTRANS_INTRANS (qore#10298 S1, S3)
+    if (conn->getActiveStream()) {
+        if (tx_ctrl == QpgTxControl::Rollback) {
+            conn->abortActiveStream(conn->getActiveStream());
+        } else if (conn->materializeActiveStream(xsink)) {
+            return -1;
+        }
+    }
+
     // the server's report of an open transaction is read now: it is unknown once the connection is lost
     const bool server_tx = conn->serverInTransaction();
     const bool ends_tx = tx_ctrl == QpgTxControl::Commit || tx_ctrl == QpgTxControl::Prepare;
@@ -5021,10 +5305,14 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     const bool may_finish = (ends_tx && !conn->serverTransactionFailed())
         || (tx_ctrl == QpgTxControl::CommitPrepared && !server_tx);
     bool commits = may_finish || (can_commit && conn->statementCommits());
+    // Do not stream a statement that the server commits on its own unless it is a plain query
+    // (closing early in autocommit would cancel and roll back INSERT/UPDATE/DELETE ... RETURNING)
+    QorePgsqlPreparedStatement* eff_stream = (stream_stmt && tx_ctrl == QpgTxControl::None
+        && !(commits && !qpg_commits_nothing(sql, false))) ? stream_stmt : nullptr;
 
     cmd_tuples = -1;
     res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink,
-        QorePGConnection::Request::Execute, true, &cmd_tuples);
+        QorePGConnection::Request::Execute, true, &cmd_tuples, eff_stream);
     // true until the server's answer is known; also for a wait that a timeout or a cancellation has ended, and for an
     // error in the session settings that are checked after the command
     outcome_unknown = commits && conn->commandSent();
@@ -5033,6 +5321,19 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     }
     ExecStatusType rc = PQresultStatus(res);
     //printd(5, "QorePgsqlStatement::execIntern() rc: %d\n", rc);
+    if (eff_stream && qpg_is_chunk_status(rc)) {
+        // Columns needing server-side lookup (money or unknown types) must materialize the result first
+        if (needsServerFollowup()) {
+            if (eff_stream->materializeStream(xsink)) {
+                return -1;
+            }
+            if (checkResultMoney(xsink)) {
+                return -1;
+            }
+            return checkResultUnknownTypes(xsink);
+        }
+        return 0;
+    }
     if (rc == PGRES_COMMAND_OK || rc == PGRES_TUPLES_OK) {
         if (ends_tx && !strcmp(PQcmdStatus(res), "ROLLBACK")) {
             // the server's answer to the COMMIT or PREPARE TRANSACTION of a failed transaction: it has rolled the
@@ -5121,13 +5422,27 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
                 PQclear(res);
                 // the state was unknown at the first attempt if the connection was lost already; the new session is idle
                 commits = can_commit && conn->statementCommits();
+                eff_stream = (stream_stmt && tx_ctrl == QpgTxControl::None
+                    && !(commits && !qpg_commits_nothing(sql, false))) ? stream_stmt : nullptr;
                 cmd_tuples = -1;
                 res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink,
-                    QorePGConnection::Request::Execute, true, &cmd_tuples);
+                    QorePGConnection::Request::Execute, true, &cmd_tuples, eff_stream);
                 // an error of this attempt says nothing about the first one, which the server can have committed
                 outcome_unknown = outcome_unknown || (commits && conn->commandSent());
                 if (*xsink) {
                     return -1;
+                }
+                if (eff_stream && res && qpg_is_chunk_status(PQresultStatus(res))) {
+                    if (needsServerFollowup()) {
+                        if (eff_stream->materializeStream(xsink)) {
+                            return -1;
+                        }
+                        if (checkResultMoney(xsink)) {
+                            return -1;
+                        }
+                        return checkResultUnknownTypes(xsink);
+                    }
+                    return 0;
                 }
             }
         } else if (res) {
@@ -5520,6 +5835,10 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
             if (!v.isNothing() && setOption(PGSQL_OPT_MAX_RESPONSE_SIZE, v, xsink)) {
                 return;
             }
+            v = opths->getKeyValue(PGSQL_OPT_STREAM_ROWS);
+            if (!v.isNothing() && setOption(PGSQL_OPT_STREAM_ROWS, v, xsink)) {
+                return;
+            }
             v = opths->getKeyValue(PGSQL_OPT_CONNECT_TIMEOUT);
             if (!v.isNothing())
                 opt_connect_timeout = static_cast<int>(v.getAsBigInt());
@@ -5809,6 +6128,10 @@ bool QorePGConnection::getExtensionArrayDataFunc(Oid oid, int& element_oid,
 }
 
 QorePGConnection::~QorePGConnection() {
+    if (active_stream) {
+        active_stream->detachStream();
+        active_stream = nullptr;
+    }
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
     if (bulk_copy) {
         ExceptionSink xsink;
@@ -5934,6 +6257,11 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
         doLostConnectionError(true, nullptr, xsink);
         return -1;
     }
+    if (active_stream) {
+        if (materializeActiveStream(xsink)) {
+            return -1;
+        }
+    }
     if (qpg_server_idle(pc)) {
         return 0;
     }
@@ -5942,6 +6270,10 @@ int QorePGConnection::commit(ExceptionSink *xsink) {
 }
 
 void QorePGConnection::resetConnection() {
+    if (active_stream) {
+        active_stream->detachStream();
+        active_stream = nullptr;
+    }
     last_status = PQTRANS_UNKNOWN;
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     if (limit_wait) {
@@ -5994,6 +6326,9 @@ int QorePGConnection::rollback(ExceptionSink *xsink) {
     if (endLostTransaction(xsink)) {
         markIfPartlyCommitted(xsink);
         return -1;
+    }
+    if (active_stream) {
+        abortActiveStream(active_stream);
     }
     if (qpg_server_idle(pc)) {
         return 0;
@@ -6715,6 +7050,10 @@ int QorePGConnection::bulkLoadBegin(const QoreString* table, const QoreListNode*
         return -1;
     }
 
+    if (active_stream && materializeActiveStream(xsink)) {
+        return -1;
+    }
+
     const bool commits = statementCommits();
     PGresult* result = execCommand(encoded->c_str(), xsink);
     if (*xsink) {
@@ -6933,6 +7272,10 @@ QoreValue QorePGConnection::copyFromStdin(const QoreString* qstr, const QoreList
 
     // Check for interrupt before COPY execution
     if (qore_check_cancel(xsink)) {
+        return QoreValue();
+    }
+
+    if (active_stream && materializeActiveStream(xsink)) {
         return QoreValue();
     }
 
@@ -7394,6 +7737,17 @@ int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
 }
 
 int QorePgsqlPreparedStatement::exec(ExceptionSink* xsink) {
+    if (stream_active) {
+        conn->closeActiveStream(this, stream_in_tx);
+        stream_active = false;
+    }
+    stream_error = false;
+    stream_dropped_rows = false;
+    stream_error_msg.clear();
+    stream_received_bytes = 0;
+    stream_total_rows = 0;
+    crow = -1;
+
     if (res)
         QorePgsqlStatement::reset();
 
@@ -7419,10 +7773,305 @@ int QorePgsqlPreparedStatement::exec(ExceptionSink* xsink) {
     //printd(5, "QorePgsqlPreparedStatement::exec() this: %p do_parse: %d nParams: %d args: %p (len: %d) sql: %s\n",
     //    this, do_parse, nParams, targs, targs ? targs->size() : 0, sql->c_str());
 
-    return execIntern(sql->c_str(), xsink);
+    return execIntern(sql->c_str(), xsink, QpgTxControl::None, conn->getStreamRows() > 0 ? this : nullptr);
+}
+
+int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, ExceptionSink* xsink) {
+    if (!stream_active) {
+        return 0;
+    }
+    auto fail_abort = [this, xsink](const char* fallback_msg) -> int {
+        if (conn->get() && PQtransactionStatus(conn->get()) == PQTRANS_ACTIVE) {
+            conn->abortActiveStream(this);
+        } else {
+            conn->finishActiveStream(this);
+        }
+        stream_active = false;
+        stream_error = true;
+        const QoreStringNode* desc = (*xsink && xsink->getExceptionDesc().getType() == NT_STRING)
+            ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
+        stream_error_msg = desc ? desc->c_str() : fallback_msg;
+        return -1;
+    };
+    if (*xsink) {
+        return fail_abort("error reading PostgreSQL stream");
+    }
+    const int64 max_bytes = conn->getMaxResponseSize();
+    for (;;) {
+        PGresult* r = conn->getNextStreamResult(xsink);
+        if (*xsink) {
+            if (r) {
+                PQclear(r);
+            }
+            return fail_abort("error reading PostgreSQL stream");
+        }
+        if (!r) {
+            stream_active = false;
+            conn->finishActiveStream(this);
+            return 0;
+        }
+        ExecStatusType status = PQresultStatus(r);
+        if (qpg_is_chunk_status(status)) {
+            stream_received_bytes += qpg_result_bytes(r);
+            if (max_bytes > 0 && stream_received_bytes > static_cast<uint64_t>(max_bytes)) {
+                PQclear(r);
+                QoreStringMaker msg("PostgreSQL query result size exceeded max_response_size limit of %lld bytes",
+                    static_cast<long long>(max_bytes));
+                xsink->raiseException("DBI:PGSQL:RESPONSE-SIZE-ERROR", "%s", msg.c_str());
+                return fail_abort(msg.c_str());
+            }
+            int nr = PQntuples(r);
+            {
+                // libpq chunked mode may attach cmdStatus/cmdTuples to the final partial PGRES_TUPLES_CHUNK
+                const char* ct = PQcmdTuples(r);
+                if (ct && *ct) {
+                    cmd_tuples = atoi(ct);
+                }
+            }
+            if (nr == 0) {
+                PQclear(r);
+                continue;
+            }
+            if (nr > INT_MAX - stream_total_rows) {
+                PQclear(r);
+                xsink->raiseException("DBI:PGSQL:STREAM-ERROR",
+                    "PostgreSQL streaming statement exceeded maximum row count");
+                return fail_abort("PostgreSQL streaming statement exceeded maximum row count");
+            }
+            stream_total_rows += nr;
+            if (!append_to_res) {
+                if (res) {
+                    if (PQntuples(res) > 0) {
+                        stream_dropped_rows = true;
+                    }
+                    PQclear(res);
+                }
+                res = r;
+                return 1;
+            }
+            // Append rows into a single collected PGRES_TUPLES_OK PGresult (qore#10298 point D)
+            std::unique_ptr<PGresult, decltype(&PQclear)> collected(nullptr, PQclear);
+            if (res && PQresultStatus(res) == PGRES_TUPLES_OK) {
+                collected.reset(res);
+                res = nullptr;
+            } else if (res) {
+                collected.reset(qpg_copy_result_slice(res, 0));
+                if (!collected) {
+                    PQclear(r);
+                    xsink->raiseException("DBI:PGSQL:MEMORY-ERROR",
+                        "out of memory collecting PostgreSQL query result");
+                    return fail_abort("out of memory collecting PostgreSQL query result");
+                }
+                PQclear(res);
+                res = nullptr;
+            }
+            if (!qpg_append_result_rows(collected, r)) {
+                PQclear(r);
+                res = collected.release();
+                xsink->raiseException("DBI:PGSQL:MEMORY-ERROR",
+                    "out of memory collecting PostgreSQL query result");
+                return fail_abort("out of memory collecting PostgreSQL query result");
+            }
+            PQclear(r);
+            res = collected.release();
+            return 1;
+        }
+        if (status == PGRES_TUPLES_OK) {
+            stream_received_bytes += qpg_result_bytes(r);
+            if (max_bytes > 0 && stream_received_bytes > static_cast<uint64_t>(max_bytes)) {
+                PQclear(r);
+                QoreStringMaker msg("PostgreSQL query result size exceeded max_response_size limit of %lld bytes",
+                    static_cast<long long>(max_bytes));
+                xsink->raiseException("DBI:PGSQL:RESPONSE-SIZE-ERROR", "%s", msg.c_str());
+                return fail_abort(msg.c_str());
+            }
+            const char* ct = PQcmdTuples(r);
+            int final_cmd_tuples = (ct && *ct) ? atoi(ct) : (cmd_tuples >= 0 ? cmd_tuples : 0);
+            PGresult* trailing_err = conn->drainStreamRemaining(xsink);
+            if (*xsink) {
+                PQclear(r);
+                if (trailing_err) {
+                    PQclear(trailing_err);
+                }
+                return fail_abort("error draining PostgreSQL stream");
+            }
+            conn->finishActiveStream(this);
+            stream_active = false;
+            if (trailing_err) {
+                PQclear(r);
+                const char* em = PQresultErrorMessage(trailing_err);
+                stream_error = true;
+                stream_error_msg = em ? em : "PostgreSQL stream error";
+                conn->checkClearResult(false, trailing_err, xsink);
+                return -1;
+            }
+            cmd_tuples = final_cmd_tuples;
+            if (!append_to_res) {
+                if (res) {
+                    if (PQntuples(res) > 0) {
+                        stream_dropped_rows = true;
+                    }
+                    PQclear(res);
+                }
+                res = r;
+            } else {
+                // Ensure res is a PGRES_TUPLES_OK result (required by checkResultMoney / checkResultUnknownTypes)
+                if (res && PQresultStatus(res) != PGRES_TUPLES_OK) {
+                    PGresult* copy = qpg_copy_result_slice(res, 0);
+                    if (!copy) {
+                        PQclear(r);
+                        stream_error = true;
+                        stream_error_msg = "out of memory collecting PostgreSQL query result";
+                        xsink->raiseException("DBI:PGSQL:MEMORY-ERROR", "%s", stream_error_msg.c_str());
+                        return -1;
+                    }
+                    PQclear(res);
+                    res = copy;
+                } else if (!res) {
+                    res = r;
+                    r = nullptr;
+                }
+                if (r) {
+                    PQclear(r);
+                }
+            }
+            if (conn->get() && PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
+                stream_error = true;
+                const QoreStringNode* desc = xsink->getExceptionDesc().getType() == NT_STRING
+                    ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
+                stream_error_msg = desc ? desc->c_str() : "error checking PostgreSQL session time zone";
+                return -1;
+            }
+            return 0;
+        }
+        if (status == PGRES_FATAL_ERROR) {
+            const char* em = PQresultErrorMessage(r);
+            stream_error = true;
+            stream_error_msg = em ? em : "PostgreSQL stream error";
+            conn->checkClearResult(false, r, xsink);
+            // Non-blocking drain respecting query-timeout / cancel while preserving the server error on xsink
+            ExceptionSink drain_xsink;
+            PGresult* extra = conn->drainStreamRemaining(&drain_xsink);
+            if (extra) {
+                PQclear(extra);
+            }
+            drain_xsink.clear();
+            if (conn->get() && PQtransactionStatus(conn->get()) == PQTRANS_ACTIVE) {
+                conn->abortActiveStream(this);
+            } else {
+                conn->finishActiveStream(this);
+            }
+            stream_active = false;
+            return -1;
+        }
+        // Unexpected non-tuple status: drain and finish
+        PQclear(r);
+        PGresult* extra = conn->drainStreamRemaining(xsink);
+        if (extra) {
+            PQclear(extra);
+        }
+        if (*xsink) {
+            return fail_abort("error draining PostgreSQL stream");
+        }
+        conn->finishActiveStream(this);
+        stream_active = false;
+        return 0;
+    }
+}
+
+int QorePgsqlPreparedStatement::materializeStream(ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return -1;
+    }
+    while (stream_active) {
+        int rc = pullNextStreamChunk(true, xsink);
+        if (rc < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int QorePgsqlPreparedStatement::ensureStreamRows(int needed_rows, ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return -1;
+    }
+    if (!stream_active) {
+        return 0;
+    }
+    if (needed_rows < 0) {
+        return materializeStream(xsink);
+    }
+    // Drop already-consumed rows before pulling more chunks so buffered memory stays bounded
+    int cur_rows = res ? PQntuples(res) : 0;
+    if (crow >= cur_rows) {
+        while (crow >= cur_rows && stream_active) {
+            int rc = pullNextStreamChunk(false, xsink);
+            if (rc <= 0) {
+                crow = 0;
+                return rc < 0 ? -1 : 0;
+            }
+            crow -= cur_rows;
+            cur_rows = PQntuples(res);
+        }
+    } else if (crow > 0 && (cur_rows - crow) < needed_rows) {
+        PGresult* compacted = qpg_copy_result_slice(res, crow);
+        if (!compacted) {
+            conn->abortActiveStream(this);
+            stream_active = false;
+            stream_error = true;
+            stream_error_msg = "out of memory compacting PostgreSQL stream buffer";
+            xsink->raiseException("DBI:PGSQL:MEMORY-ERROR", "%s", stream_error_msg.c_str());
+            return -1;
+        }
+        PQclear(res);
+        res = compacted;
+        stream_dropped_rows = true;
+        crow = 0;
+        cur_rows = PQntuples(res);
+    }
+    while (stream_active && (PQntuples(res) - crow) < needed_rows) {
+        int rc = pullNextStreamChunk(true, xsink);
+        if (rc < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int QorePgsqlPreparedStatement::rowsAffected(ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return -1;
+    }
+    if (stream_active && materializeStream(xsink)) {
+        return -1;
+    }
+    return QorePgsqlStatement::rowsAffected();
+}
+
+QoreHashNode* QorePgsqlPreparedStatement::getOutput(ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return nullptr;
+    }
+    if (stream_dropped_rows) {
+        xsink->raiseException("DBI:PGSQL:STREAM-ERROR",
+            "cannot call getOutput() or getOutputRows() after earlier rows of a streaming statement were discarded");
+        return nullptr;
+    }
+    if (stream_active && materializeStream(xsink)) {
+        return nullptr;
+    }
+    return getOutputHash(xsink);
+}
+
+QoreHashNode* QorePgsqlPreparedStatement::getOutputRows(ExceptionSink* xsink) {
+    return getOutput(xsink);
 }
 
 QoreHashNode* QorePgsqlPreparedStatement::fetchRow(ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return nullptr;
+    }
     if (crow == -1) {
         xsink->raiseException("DBI:PGSQL-FETCH-ROW-ERROR", "call SQLStatement::next() before calling "
             "SQLStatement::fetchRow()");
@@ -7434,12 +8083,18 @@ QoreHashNode* QorePgsqlPreparedStatement::fetchRow(ExceptionSink* xsink) {
 QoreListNode* QorePgsqlPreparedStatement::fetchRows(int rows, ExceptionSink *xsink) {
     if (crow == -1)
         crow = 0;
+    if (ensureStreamRows(rows, xsink)) {
+        return nullptr;
+    }
     return getOutputList(xsink, &crow, rows);
 }
 
 QoreHashNode* QorePgsqlPreparedStatement::fetchColumns(int rows, ExceptionSink *xsink) {
     if (crow == -1)
         crow = 0;
+    if (ensureStreamRows(rows, xsink)) {
+        return nullptr;
+    }
     return getOutputHash(xsink, false, &crow, rows);
 }
 
@@ -7447,6 +8102,9 @@ QoreHashNode* QorePgsqlPreparedStatement::fetchColumns(int rows, ExceptionSink *
 QoreColumnarResult* QorePgsqlPreparedStatement::fetchColumnar(int rows, ExceptionSink *xsink) {
     if (crow == -1)
         crow = 0;
+    if (ensureStreamRows(rows, xsink)) {
+        return nullptr;
+    }
     return getOutputColumnar(xsink, false, &crow, rows);
 }
 #endif
@@ -7606,9 +8264,31 @@ QoreHashNode* QorePgsqlStatement::describe(ExceptionSink *xsink) {
     return h.release();
 }
 
-bool QorePgsqlPreparedStatement::next() {
+bool QorePgsqlPreparedStatement::next(ExceptionSink* xsink) {
+    if (checkStreamError(xsink)) {
+        return false;
+    }
     assert(res);
+    if (crow == INT_MAX) {
+        if (stream_active) {
+            conn->abortActiveStream(this);
+            stream_active = false;
+        }
+        stream_error = true;
+        stream_error_msg = "PostgreSQL streaming statement exceeded maximum row count";
+        xsink->raiseException("DBI:PGSQL:STREAM-ERROR", "%s", stream_error_msg.c_str());
+        return false;
+    }
     ++crow;
+    while (crow >= PQntuples(res) && stream_active) {
+        int consumed = PQntuples(res);
+        int rc = pullNextStreamChunk(false, xsink);
+        if (rc <= 0) {
+            crow = -1;
+            return false;
+        }
+        crow -= consumed;
+    }
     if (crow >= PQntuples(res)) {
         crow = -1;
         return false;
@@ -7617,6 +8297,16 @@ bool QorePgsqlPreparedStatement::next() {
 }
 
 void QorePgsqlPreparedStatement::reset(ExceptionSink* xsink) {
+    if (stream_active) {
+        conn->closeActiveStream(this, stream_in_tx);
+        stream_active = false;
+    }
+    stream_error = false;
+    stream_dropped_rows = false;
+    stream_error_msg.clear();
+    stream_received_bytes = 0;
+    stream_total_rows = 0;
+
     if (sql) {
         delete sql;
         sql = nullptr;

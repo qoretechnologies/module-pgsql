@@ -773,7 +773,7 @@ static int pgsql_stmt_affected_rows(SQLStatement* stmt, ExceptionSink* xsink) {
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
-   return bg->rowsAffected();
+   return bg->rowsAffected(xsink);
 }
 
 static QoreHashNode* pgsql_stmt_get_output(SQLStatement* stmt, ExceptionSink* xsink) {
@@ -782,7 +782,7 @@ static QoreHashNode* pgsql_stmt_get_output(SQLStatement* stmt, ExceptionSink* xs
    assert(bg);
 
    QorePgsqlStatement::ResultGuard guard(*bg, xsink);
-   return bg->getOutputHash(xsink);
+   return bg->getOutput(xsink);
 }
 
 static QoreHashNode* pgsql_stmt_get_output_rows(SQLStatement* stmt, ExceptionSink* xsink) {
@@ -791,7 +791,7 @@ static QoreHashNode* pgsql_stmt_get_output_rows(SQLStatement* stmt, ExceptionSin
    assert(bg);
 
    QorePgsqlStatement::ResultGuard guard(*bg, xsink);
-   return bg->getOutputHash(xsink);
+   return bg->getOutputRows(xsink);
 }
 
 static QoreHashNode* pgsql_stmt_fetch_row(SQLStatement* stmt, ExceptionSink* xsink) {
@@ -846,7 +846,7 @@ static bool pgsql_stmt_next(SQLStatement* stmt, ExceptionSink* xsink) {
    QorePgsqlPreparedStatement* bg = (QorePgsqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
-   return bg->next();
+   return bg->next(xsink);
 }
 
 static int pgsql_stmt_close(SQLStatement* stmt, ExceptionSink* xsink) {
@@ -972,6 +972,7 @@ static void pgsql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) 
     register_plain_option(PGSQL_OPT_QUERY_TIMEOUT, "maximum milliseconds to wait for a synchronous query; 0 disables the deadline", bigIntTypeInfo);
 #endif
     register_plain_option(PGSQL_OPT_MAX_RESPONSE_SIZE, "maximum result size in bytes for a single PostgreSQL query (0 = no limit, default: 0); counts server payload bytes plus 8 bytes per cell while chunks arrive", bigIntTypeInfo);
+    register_plain_option(PGSQL_OPT_STREAM_ROWS, "number of rows per chunk when streaming SQLStatement results from PostgreSQL (0 = off, default: 0); requires libpq chunked/single-row mode", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_CONNECT_TIMEOUT, "maximum time in seconds for each connection endpoint; a timed-out host is skipped and the remaining hosts are tried (libpq connect_timeout); 0 (the default) means no client-side limit", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_TCP_USER_TIMEOUT, "maximum time in milliseconds that transmitted data may remain unacknowledged before the connection is closed (libpq tcp_user_timeout, TCP_USER_TIMEOUT socket option; default: 30000); bounds how long a query in flight blocks when the server's host disappears without closing the connection, which keepalives do not cover; 0 means use the operating system default; requires libpq 12 or later (the default is not applied with an older client library)", bigIntTypeInfo);
     register_plain_option(PGSQL_OPT_APPLICATION_NAME, "an application name reported to the server and shown in pg_stat_activity.application_name (libpq application_name); useful for identifying which client/pool owns each backend connection; unset by default (the libpq default applies)", stringTypeInfo);

@@ -43,6 +43,7 @@ class PgsqlOptionFlagsTest inherits QUnit::Test {
             "transaction-lock-timeout-ms",
             "query-timeout",
             "max_response_size",
+            "stream_rows",
             "tcp-user-timeout",
             "no-process-defaults",
             "application-name",

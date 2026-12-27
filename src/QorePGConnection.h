@@ -467,6 +467,7 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_TX_LOCK_TIMEOUT     "transaction-lock-timeout-ms"
 #define PGSQL_OPT_QUERY_TIMEOUT       "query-timeout"
 #define PGSQL_OPT_MAX_RESPONSE_SIZE   "max_response_size"
+#define PGSQL_OPT_STREAM_ROWS         "stream_rows"
 #define PGSQL_OPT_CONNECT_TIMEOUT     "connect-timeout"
 #define PGSQL_OPT_TCP_USER_TIMEOUT    "tcp-user-timeout"
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
@@ -558,6 +559,8 @@ private:
     DLLLOCAL int parseRegion(const char* value, ExceptionSink* xsink);
 };
 
+class QorePgsqlPreparedStatement;
+
 class QorePGConnection {
 protected:
     Datasource* ds;
@@ -581,6 +584,9 @@ protected:
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
     int opt_query_timeout = 0;
     int64 opt_max_response_size = 0;
+    int opt_stream_rows = 0;
+    //! Currently streaming SQLStatement on this connection, if any (qore#10298)
+    QorePgsqlPreparedStatement* active_stream = nullptr;
     int opt_tx_lock_timeout = 0;
     // true while the waits for the server are limited without the option; see QpgWaitLimit
     bool limit_wait = false;
@@ -901,6 +907,16 @@ public:
             opt_max_response_size = limit;
             return 0;
         }
+        if (!strcasecmp(opt, PGSQL_OPT_STREAM_ROWS)) {
+            int64 rows = val.getAsBigInt();
+            if (rows < 0 || rows > INT_MAX) {
+                xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "stream_rows must be 0 through %d (got %lld)",
+                    INT_MAX, static_cast<long long>(rows));
+                return -1;
+            }
+            opt_stream_rows = static_cast<int>(rows);
+            return 0;
+        }
         if (!strcasecmp(opt, PGSQL_OPT_CONNECT_TIMEOUT)) {
             opt_connect_timeout = static_cast<int>(val.getAsBigInt());
             return 0;
@@ -998,6 +1014,8 @@ public:
             return static_cast<int64>(opt_query_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_MAX_RESPONSE_SIZE))
             return opt_max_response_size;
+        if (!strcasecmp(opt, PGSQL_OPT_STREAM_ROWS))
+            return static_cast<int64>(opt_stream_rows);
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
             return static_cast<int64>(opt_tcp_user_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS))
@@ -1108,6 +1126,42 @@ public:
         return opt_max_response_size;
     }
 
+    DLLLOCAL int getStreamRows() const {
+        return opt_stream_rows;
+    }
+
+    DLLLOCAL QorePgsqlPreparedStatement* getActiveStream() const {
+        return active_stream;
+    }
+
+    DLLLOCAL void setActiveStream(QorePgsqlPreparedStatement* stmt) {
+        active_stream = stmt;
+    }
+
+    DLLLOCAL void finishActiveStream(QorePgsqlPreparedStatement* stmt) {
+        if (active_stream == stmt) {
+            active_stream = nullptr;
+            rememberStatus();
+        }
+    }
+
+    //! Pulls the next PGresult* for an active streaming statement, handling non-blocking poll, timeout, and cancel
+    DLLLOCAL PGresult* getNextStreamResult(ExceptionSink* xsink);
+
+    //! Drains any remaining PGresult* until nullptr using non-blocking poll/timeout/cancel; returns first fatal error
+    //! result (caller owns it) if any
+    DLLLOCAL PGresult* drainStreamRemaining(ExceptionSink* xsink);
+
+    //! Materializes all remaining chunks of active_stream into a single PGresult (under max_response_size)
+    DLLLOCAL int materializeActiveStream(ExceptionSink* xsink);
+
+    //! Closes an active stream when its statement is reset/closed: drains without cancelling in an open transaction,
+    //! cancels and drains outside a transaction
+    DLLLOCAL void closeActiveStream(QorePgsqlPreparedStatement* stmt, bool in_tx);
+
+    //! Cancels and drains the active stream (used on error, limit violation, thread cancel, or rollback)
+    DLLLOCAL void abortActiveStream(QorePgsqlPreparedStatement* stmt);
+
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
     /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
         connection is found lost by a send and a transaction was open before it (the server's own report of the last
@@ -1116,12 +1170,14 @@ public:
     */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink,
-        Request request = Request::Execute, bool enforce_size_limit = false, int* out_cmd_tuples = nullptr);
+        Request request = Request::Execute, bool enforce_size_limit = false, int* out_cmd_tuples = nullptr,
+        QorePgsqlPreparedStatement* stream_stmt = nullptr);
 
     //! the send itself of execQuery(), which records nothing
     DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
         const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
-        bool enforce_size_limit = false, int* out_cmd_tuples = nullptr);
+        bool enforce_size_limit = false, int* out_cmd_tuples = nullptr,
+        QorePgsqlPreparedStatement* stream_stmt = nullptr);
 
     //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
     //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
@@ -1469,8 +1525,11 @@ protected:
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
+    //! Returns true if any column in res requires server-side follow-up (money or unknown type OID)
+    DLLLOCAL bool needsServerFollowup() const;
     //! executes a command; an error after which the server may have committed is marked in the exception
-    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None);
+    DLLLOCAL int execIntern(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl = QpgTxControl::None,
+        QorePgsqlPreparedStatement* stream_stmt = nullptr);
     //! records that the server can have committed the statement on its own
     /** A select method starts no transaction of the datasource, so outside one its statement is no part of any, and a
         record would mark the work of the next user of a pooled connection.  Any other statement is recorded also when
@@ -1485,7 +1544,8 @@ protected:
     /** @param outcome_unknown set to true when an error is returned and the server may have committed: the command
         commits, the server can have received it, and no answer says that it failed
     */
-    DLLLOCAL int execCommand(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl, bool& outcome_unknown);
+    DLLLOCAL int execCommand(const char* sql, ExceptionSink* xsink, QpgTxControl tx_ctrl, bool& outcome_unknown,
+        QorePgsqlPreparedStatement* stream_stmt = nullptr);
     DLLLOCAL void setupColumnNames(strvec_t& cvec, int num_columns);
 
 public:
@@ -1549,29 +1609,84 @@ protected:
     int crow;
     bool do_parse;
     bool parsed;
+    //! streaming state (qore#10298)
+    bool stream_active = false;
+    bool stream_dropped_rows = false;
+    uint64_t stream_received_bytes = 0;
+    int64 stream_total_rows = 0;
+    bool stream_in_tx = false;
+    bool stream_error = false;
+    std::string stream_error_msg;
 
     DLLLOCAL int prepareIntern(const QoreListNode* args, ExceptionSink* xsink);
+    //! Pulls the next chunk from an active stream: returns 1 if rows arrived, 0 on clean EOF, -1 on error.
+    //! If append_to_res is false, replaces res with the new chunk; if true, copies rows into a single collected res.
+    DLLLOCAL int pullNextStreamChunk(bool append_to_res, ExceptionSink* xsink);
+    //! Ensures at least needed_rows are buffered starting from crow (or all rows if needed_rows < 0)
+    DLLLOCAL int ensureStreamRows(int needed_rows, ExceptionSink* xsink);
+    //! Raises DBI:PGSQL:STREAM-ERROR if stream_error is set
+    DLLLOCAL bool checkStreamError(ExceptionSink* xsink) const {
+        if (stream_error) {
+            xsink->raiseException("DBI:PGSQL:STREAM-ERROR", "%s",
+                stream_error_msg.empty() ? "streaming statement ended with an error" : stream_error_msg.c_str());
+            return true;
+        }
+        return false;
+    }
 
 public:
     DLLLOCAL QorePgsqlPreparedStatement(Datasource* ds) : QorePgsqlStatement(ds), sql(0), targs(0), crow(-1), do_parse(false), parsed(false) {
     }
 
     DLLLOCAL ~QorePgsqlPreparedStatement() {
+        if (stream_active) {
+            conn->closeActiveStream(this, stream_in_tx);
+            stream_active = false;
+        }
         assert(!sql);
     }
+
+    //! Marks stream started with initial received bytes, row count, and transaction state
+    DLLLOCAL void beginStream(uint64_t initial_bytes, int initial_rows, bool in_tx) {
+        stream_active = true;
+        stream_dropped_rows = false;
+        stream_received_bytes = initial_bytes;
+        stream_total_rows = initial_rows;
+        stream_in_tx = in_tx;
+        stream_error = false;
+        stream_error_msg.clear();
+        conn->setActiveStream(this);
+    }
+
+    //! Detaches from connection on reset/destruction; marks stream ended with error so next() never reports EOF
+    DLLLOCAL void detachStream() {
+        if (stream_active) {
+            stream_active = false;
+            stream_error = true;
+            if (stream_error_msg.empty()) {
+                stream_error_msg = "PostgreSQL connection was reset or closed while streaming";
+            }
+        }
+    }
+
+    //! Materializes all remaining chunks of this active stream into a single PGresult (under max_response_size)
+    DLLLOCAL int materializeStream(ExceptionSink* xsink);
 
     // returns 0 for OK, -1 for error
     DLLLOCAL int prepare(const QoreString& sql, const QoreListNode* args, bool n_parse, ExceptionSink* xsink);
     DLLLOCAL int bind(const QoreListNode& l, ExceptionSink* xsink);
     DLLLOCAL int execDescribe(ExceptionSink* xsink);
     DLLLOCAL int exec(ExceptionSink* xsink);
+    DLLLOCAL int rowsAffected(ExceptionSink* xsink);
+    DLLLOCAL QoreHashNode* getOutput(ExceptionSink* xsink);
+    DLLLOCAL QoreHashNode* getOutputRows(ExceptionSink* xsink);
     DLLLOCAL QoreHashNode* fetchRow(ExceptionSink* xsink);
     DLLLOCAL QoreListNode* fetchRows(int rows, ExceptionSink* xsink);
     DLLLOCAL QoreHashNode* fetchColumns(int rows, ExceptionSink* xsink);
 #ifdef QDBI_METHOD_STMT_FETCH_COLUMNAR
     DLLLOCAL QoreColumnarResult* fetchColumnar(int rows, ExceptionSink* xsink);
 #endif
-    DLLLOCAL bool next();
+    DLLLOCAL bool next(ExceptionSink* xsink);
 
     DLLLOCAL void reset(ExceptionSink *xsink);
 };
