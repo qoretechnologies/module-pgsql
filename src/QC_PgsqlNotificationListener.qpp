@@ -35,8 +35,7 @@ public:
         if (!cfg) {
             return false;
         }
-        auto type = cfg->getKeyValue("type").get<const QoreStringNode>();
-        if (!type || !type->equal("pgsql")) {
+        if (QoreStringDataHelper(cfg->getKeyValue("type")) != "pgsql") {
             xsink->raiseException("PGSQL-LISTENER-ERROR", "a pgsql datasource is required");
             return false;
         }
@@ -46,8 +45,9 @@ public:
         }
         ds.reset(new Datasource(driver));
         auto set = [&](const char* key, void (Datasource::*setter)(const char*)) {
-            if (auto value = cfg->getKeyValue(key).get<const QoreStringNode>()) {
-                (ds.get()->*setter)(value->c_str());
+            QoreStringDataHelper value(cfg->getKeyValue(key));
+            if (value) {
+                (ds.get()->*setter)(value.c_str());
             }
         };
         set("db", &Datasource::setPendingDBName);
