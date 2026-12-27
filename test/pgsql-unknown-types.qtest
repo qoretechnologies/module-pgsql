@@ -1,0 +1,438 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%prepend-module-path "${SCRIPT_DIR}/../build-debug"
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+
+%exec-class PgsqlUnknownTypesTest
+
+#! Tests selecting columns of PostgreSQL types the driver does not decode natively (qore#10280)
+/** Covers enumerations, composite types (named and anonymous record), ranges, multiranges, tsvector,
+    tsquery, arrays of unknown types, NULL and empty values, rows, columns, prepared statements,
+    mixed known/unknown columns, autocommit and transactional sessions, and bound inserts.
+*/
+class PgsqlUnknownTypesTest inherits Test {
+    private {
+        string suffix;
+    }
+
+    constructor() : Test("PostgreSQL unknown types", "1.0", \ARGV) {
+        suffix = sprintf("%d_%d", getpid(), clock_getmicros() % 1000000);
+        addTestCase("enum, composite, range, tsvector scalar values (value, empty, NULL)", \scalarTypesTest());
+        addTestCase("arrays of enum, composite, range, tsvector (value, empty, NULL, 2D)", \arrayTypesTest());
+        addTestCase("rows, columns, and multi-column mixed known/unknown select", \rowsAndColumnsTest());
+        addTestCase("prepared statement (SQLStatement) fetchRow, fetchRows, fetchColumns", \preparedStatementTest());
+        addTestCase("anonymous record (ROW(...)) and record[]", \anonymousRecordTest());
+        addTestCase("empty result set and all-NULL result set", \emptyAndAllNullTest());
+        addTestCase("bound insert into enum and enum[] columns then select (#10275)", \boundInsertEnumTest());
+        addTestCase("autocommit mode without explicit transaction", \autocommitTest());
+        addTestCase("multi-batch conversion (> 512 unknown values)", \multiBatchTest());
+        addTestCase("record[] inside a record, varying depths, and 64 MiB size limit", \nestedRecordLimitsTest());
+        addTestCase("conversion error (pg_node_tree) keeps transaction and autocommit usable", \unreceivableTypeTest());
+        addTestCase("void result, domain-over-int array, and restricted search_path", \voidDomainAndSearchPathTest());
+        set_return_value(main());
+    }
+
+    private Datasource connection(bool autocommit = False) {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        if (autocommit) {
+            ds.setAutoCommit(True);
+        }
+        return ds;
+    }
+
+    scalarTypesTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_mood as enum ('sad', 'ok', 'happy', '')");
+        ds.exec("create type pg_temp.t10280_pair as (label text, qty int)");
+
+        # enum: value, empty label, NULL
+        hash<auto> r = ds.selectRow(
+            "select 'happy'::pg_temp.t10280_mood as v, ''::pg_temp.t10280_mood as e, "
+            "null::pg_temp.t10280_mood as n");
+        assertEq("happy", r.v);
+        assertEq("string", r.v.type());
+        assertEq("", r.e);
+        assertEq("string", r.e.type());
+        assertEq(NULL, r.n);
+
+        # composite: value, quoted comma/empty fields, all-NULL fields, NULL composite
+        r = ds.selectRow(
+            "select ('alpha', 7)::pg_temp.t10280_pair as v, "
+            "('a,b', 0)::pg_temp.t10280_pair as q, "
+            "('', null)::pg_temp.t10280_pair as e, "
+            "(null, null)::pg_temp.t10280_pair as nn, "
+            "null::pg_temp.t10280_pair as n");
+        assertEq("(alpha,7)", r.v);
+        assertEq("(\"a,b\",0)", r.q);
+        assertEq("(\"\",)", r.e);
+        assertEq("(,)", r.nn);
+        assertEq(NULL, r.n);
+
+        # range: value, empty range, unbounded, NULL
+        r = ds.selectRow(
+            "select '[1,10)'::int4range as v, 'empty'::int4range as e, "
+            "'(,5]'::int4range as u, null::int4range as n");
+        assertEq("[1,10)", r.v);
+        assertEq("empty", r.e);
+        assertEq("(,6)", r.u);
+        assertEq(NULL, r.n);
+
+        # tsvector and tsquery: value, empty, NULL
+        r = ds.selectRow(
+            "select to_tsvector('simple', 'fat cats') as v, ''::tsvector as e, null::tsvector as n, "
+            "to_tsquery('simple', 'fat & cats') as qv, ''::tsquery as qe, null::tsquery as qn");
+        assertEq("'cats':2 'fat':1", r.v);
+        assertEq("", r.e);
+        assertEq("string", r.e.type());
+        assertEq(NULL, r.n);
+        assertEq("'fat' & 'cats'", r.qv);
+        assertEq("", r.qe);
+        assertEq(NULL, r.qn);
+    }
+
+    arrayTypesTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_mood_a as enum ('sad', 'ok', 'happy', '')");
+        ds.exec("create type pg_temp.t10280_pair_a as (label text, qty int)");
+
+        hash<auto> r = ds.selectRow(
+            "select "
+            "array['sad', '', 'happy', null]::pg_temp.t10280_mood_a[] as ea, "
+            "'{}'::pg_temp.t10280_mood_a[] as eempty, "
+            "null::pg_temp.t10280_mood_a[] as enull, "
+            "array[array['sad', 'ok'], array['happy', null]]::pg_temp.t10280_mood_a[][] as e2d, "
+            "array[('a', 1)::pg_temp.t10280_pair_a, ('', null)::pg_temp.t10280_pair_a, null] as ca, "
+            "'{}'::pg_temp.t10280_pair_a[] as cempty, "
+            "array['[1,5)'::int4range, 'empty'::int4range, null] as ra, "
+            "'{}'::int4range[] as rempty, "
+            "array[to_tsvector('simple', 'alpha beta'), ''::tsvector, null] as ta, "
+            "'{}'::tsvector[] as tempty");
+
+        assertEq(("sad", "", "happy", NULL), r.ea);
+        assertEq((), r.eempty);
+        assertEq(NULL, r.enull);
+        assertEq((("sad", "ok"), ("happy", NULL)), r.e2d);
+        assertEq(("(a,1)", "(\"\",)", NULL), r.ca);
+        assertEq((), r.cempty);
+        assertEq(("[1,5)", "empty", NULL), r.ra);
+        assertEq((), r.rempty);
+        assertEq(("'alpha':1 'beta':2", "", NULL), r.ta);
+        assertEq((), r.tempty);
+    }
+
+    rowsAndColumnsTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_status as enum ('new', 'done', '')");
+        ds.exec("create type pg_temp.t10280_item as (k text, v int)");
+        ds.exec("create temporary table t10280_tbl ("
+            "id int, name text, flag boolean, amt numeric(10,2), raw bytea, nums int[], "
+            "st pg_temp.t10280_status, it pg_temp.t10280_item, rg int4range, tv tsvector, "
+            "sts pg_temp.t10280_status[])");
+
+        ds.exec("insert into t10280_tbl values "
+            "(1, 'one', true, 12.50, '\\xdeadbeef'::bytea, array[1, 2], 'new', ('x', 10), '[1,4)', "
+            "to_tsvector('simple', 'hello world'), array['new', 'done']::pg_temp.t10280_status[]), "
+            "(2, 'two', false, 0.00, ''::bytea, '{}'::int[], '', ('', null), 'empty', ''::tsvector, "
+            "'{}'::pg_temp.t10280_status[]), "
+            "(3, null, null, null, null, null, null, null, null, null, null)");
+
+        # selectRows (list of row hashes)
+        list<hash<auto>> rows = ds.selectRows("select * from t10280_tbl order by id");
+        assertEq(3, rows.size());
+
+        # Row 1: known types keep exact native Qore types
+        assertEq(1, rows[0].id);
+        assertEq("integer", rows[0].id.type());
+        assertEq("one", rows[0].name);
+        assertEq(True, rows[0].flag);
+        assertEq("bool", rows[0].flag.type());
+        assertEq(12.50n, rows[0].amt);
+        assertEq("number", rows[0].amt.type());
+        assertEq(<deadbeef>, rows[0].raw);
+        assertEq("binary", rows[0].raw.type());
+        assertEq((1, 2), rows[0].nums);
+        # Row 1: unknown types as text / list of text
+        assertEq("new", rows[0].st);
+        assertEq("(x,10)", rows[0].it);
+        assertEq("[1,4)", rows[0].rg);
+        assertEq("'hello':1 'world':2", rows[0].tv);
+        assertEq(("new", "done"), rows[0].sts);
+
+        # Row 2: empty values
+        assertEq("", rows[1].st);
+        assertEq("(\"\",)", rows[1].it);
+        assertEq("empty", rows[1].rg);
+        assertEq("", rows[1].tv);
+        assertEq((), rows[1].sts);
+
+        # Row 3: NULL values
+        assertEq(NULL, rows[2].st);
+        assertEq(NULL, rows[2].it);
+        assertEq(NULL, rows[2].rg);
+        assertEq(NULL, rows[2].tv);
+        assertEq(NULL, rows[2].sts);
+
+        # select (hash of column lists)
+        hash<auto> cols = ds.select("select * from t10280_tbl order by id");
+        assertEq((1, 2, 3), cols.id);
+        assertEq(("new", "", NULL), cols.st);
+        assertEq(("(x,10)", "(\"\",)", NULL), cols.it);
+        assertEq(("[1,4)", "empty", NULL), cols.rg);
+        assertEq(("'hello':1 'world':2", "", NULL), cols.tv);
+        assertEq((("new", "done"), (), NULL), cols.sts);
+    }
+
+    preparedStatementTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_pstatus as enum ('a', 'b', '')");
+        ds.exec("create type pg_temp.t10280_pcomp as (x text, y int)");
+        ds.exec("create temporary table t10280_ptbl ("
+            "id int, st pg_temp.t10280_pstatus, cp pg_temp.t10280_pcomp, rg int4range, tv tsvector, "
+            "arr pg_temp.t10280_pstatus[])");
+        ds.exec("insert into t10280_ptbl values "
+            "(1, 'a', ('k', 1), '[1,3)', to_tsvector('simple', 'cat'), array['a', null]::pg_temp.t10280_pstatus[]), "
+            "(2, '', ('', null), 'empty', ''::tsvector, '{}'::pg_temp.t10280_pstatus[]), "
+            "(3, null, null, null, null, null)");
+
+        # fetchRow via next()
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select id, st, cp, rg, tv, arr from t10280_ptbl where id >= %v order by id", 1);
+            stmt.exec();
+            list<hash<auto>> got = ();
+            while (stmt.next()) {
+                got += stmt.fetchRow();
+            }
+            assertEq(3, got.size());
+            assertEq("a", got[0].st);
+            assertEq("(k,1)", got[0].cp);
+            assertEq("[1,3)", got[0].rg);
+            assertEq("'cat':1", got[0].tv);
+            assertEq(("a", NULL), got[0].arr);
+            assertEq("", got[1].st);
+            assertEq("empty", got[1].rg);
+            assertEq("", got[1].tv);
+            assertEq((), got[1].arr);
+            assertEq(NULL, got[2].st);
+            assertEq(NULL, got[2].arr);
+
+            # Re-execute same prepared statement with different bind to verify reset clears cached state
+            stmt.bind(2);
+            stmt.exec();
+            list<hash<auto>> got2 = stmt.fetchRows(-1);
+            assertEq(2, got2.size());
+            assertEq(2, got2[0].id);
+            assertEq("", got2[0].st);
+            assertEq(NULL, got2[1].st);
+        }
+
+        # fetchColumns
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select id, st, cp, rg, tv, arr from t10280_ptbl order by id");
+            stmt.exec();
+            hash<auto> cols = stmt.fetchColumns(-1);
+            assertEq((1, 2, 3), cols.id);
+            assertEq(("a", "", NULL), cols.st);
+            assertEq(("(k,1)", "(\"\",)", NULL), cols.cp);
+            assertEq(("[1,3)", "empty", NULL), cols.rg);
+            assertEq(("'cat':1", "", NULL), cols.tv);
+            assertEq((("a", NULL), (), NULL), cols.arr);
+        }
+    }
+
+    anonymousRecordTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        hash<auto> r = ds.selectRow(
+            "select row(1, 'hello') as v, row('', null) as e, row('a,b', 'c\"d') as q, "
+            "row(1, row('x,y', null)) as nested, "
+            "null::record as n, array[row(1, 'x'), row(2, null)] as arr");
+        assertEq("(1,hello)", r.v);
+        assertEq("(\"\",)", r.e);
+        assertEq("(\"a,b\",\"c\"\"d\")", r.q);
+        assertEq("(1,\"(\"\"x,y\"\",)\")", r.nested);
+        assertEq(NULL, r.n);
+        assertEq(("(1,x)", "(2,)"), r.arr);
+    }
+
+    emptyAndAllNullTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_e as enum ('x')");
+        ds.exec("create temporary table t10280_empty (e pg_temp.t10280_e, rg int4range, tv tsvector)");
+
+        assertEq((), ds.selectRows("select * from t10280_empty"));
+        assertEq({"e": (), "rg": (), "tv": ()}, ds.select("select * from t10280_empty"));
+
+        ds.exec("insert into t10280_empty values (null, null, null)");
+        assertEq({"e": NULL, "rg": NULL, "tv": NULL}, ds.selectRow("select * from t10280_empty"));
+    }
+
+    boundInsertEnumTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        ds.exec("create type pg_temp.t10280_color as enum ('red', 'green', 'blue')");
+        ds.exec("create temporary table t10280_colors (c pg_temp.t10280_color, cs pg_temp.t10280_color[])");
+
+        # Bound insert with explicit cast (pattern used by #10275 TableMapper/SqlUtil)
+        ds.exec("insert into t10280_colors (c, cs) values (cast(%v as pg_temp.t10280_color), "
+            "cast(%v as pg_temp.t10280_color[]))", "green", ("red", "blue"));
+        hash<auto> r = ds.selectRow("select c, cs from t10280_colors");
+        assertEq("green", r.c);
+        assertEq(("red", "blue"), r.cs);
+    }
+
+    autocommitTest() {
+        Datasource ds = connection(True);
+        string ename = "t10280_ac_enum_" + suffix;
+        string tname = "t10280_ac_tbl_" + suffix;
+        on_exit {
+            try { ds.exec("drop table if exists " + tname); } catch () {}
+            try { ds.exec("drop type if exists " + ename); } catch () {}
+        }
+        ds.exec("create type " + ename + " as enum ('yes', 'no')");
+        ds.exec("create table " + tname + " (e " + ename + ", rg int4range, tv tsvector)");
+        ds.exec("insert into " + tname + " values ('yes', '[1,2]', to_tsvector('simple', 'ok'))");
+        hash<auto> r = ds.selectRow("select e, rg, tv from " + tname);
+        assertEq("yes", r.e);
+        assertEq("[1,3)", r.rg);
+        assertEq("'ok':1", r.tv);
+    }
+
+    multiBatchTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        # 600 rows x 2 unknown columns = 1200 values (> 512 batch size -> 3 batches)
+        list<hash<auto>> rows = ds.selectRows(
+            "select g as id, int4range(g, g + 1) as rg, to_tsvector('simple', 'w' || g) as tv "
+            "from generate_series(1, 600) as g order by g");
+        assertEq(600, rows.size());
+        assertEq("[1,2)", rows[0].rg);
+        assertEq("'w1':1", rows[0].tv);
+        assertEq("[512,513)", rows[511].rg);
+        assertEq("[513,514)", rows[512].rg);
+        assertEq("[600,601)", rows[599].rg);
+        assertEq("'w600':1", rows[599].tv);
+    }
+
+    private string makeNestedRowExpr(int depth) {
+        string expr = "row(1, 2)";
+        for (int i = 1; i < depth; ++i) {
+            expr = sprintf("row(1, %s)", expr);
+        }
+        return expr;
+    }
+
+    nestedRecordLimitsTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        # record[] inside an anonymous record (1, 2, and 3 levels of nested record[], plus non-1 lower bounds)
+        # compared directly against PostgreSQL's own ::text output
+        hash<auto> ra = ds.selectRow(
+            "select "
+            "row(1, array[row(1, 2), row(3, null)]) as r1, "
+            "row(1, array[row(1, 2), row(3, null)])::text as r1_txt, "
+            "row(1, array[row(2, array[row(3, 4), row(5, null)])]) as r2, "
+            "row(1, array[row(2, array[row(3, 4), row(5, null)])])::text as r2_txt, "
+            "row(1, array[row(2, array[row(3, array[row(4, 'a,b')])])]) as r3, "
+            "row(1, array[row(2, array[row(3, array[row(4, 'a,b')])])])::text as r3_txt, "
+            "row(1, array_fill(row(7, 'k'), array[2], array[5])) as rlb, "
+            "row(1, array_fill(row(7, 'k'), array[2], array[5]))::text as rlb_txt");
+        assertEq(ra.r1_txt, ra.r1);
+        assertEq(ra.r2_txt, ra.r2);
+        assertEq(ra.r3_txt, ra.r3);
+        assertEq(ra.rlb_txt, ra.rlb);
+
+        # several rows with nested records of different depths
+        list<hash<auto>> rows = ds.selectRows(
+            "select 1 as id, " + makeNestedRowExpr(1) + " as r "
+            "union all select 2, " + makeNestedRowExpr(3) + " "
+            "union all select 3, " + makeNestedRowExpr(6) + " "
+            "union all select 4, null::record "
+            "order by id");
+        assertEq(4, rows.size());
+        assertEq("(1,2)", rows[0].r);
+        assertTrue(rows[1].r.size() > rows[0].r.size());
+        assertTrue(rows[2].r.size() > rows[1].r.size());
+        assertEq(NULL, rows[3].r);
+
+        # Just below the 64 MiB limit (depth 25 -> ~33.5 MiB formatted text) succeeds
+        string d25 = ds.selectRow("select " + makeNestedRowExpr(25) + " as r").r;
+        assertTrue(d25.size() > 16 * 1024 * 1024 && d25.size() < 64 * 1024 * 1024,
+            sprintf("depth 25 size %d", d25.size()));
+
+        # Above the 64 MiB limit (depth 26 -> ~67 MiB > 64 MiB) is refused cleanly with limit named
+        assertThrows("DBI:PGSQL:TYPE-ERROR", "67108864", \ds.selectRow(),
+            ("select " + makeNestedRowExpr(26) + " as r"));
+    }
+
+    unreceivableTypeTest() {
+        # In an open transaction: pg_node_tree cannot be received by PostgreSQL; error names column and
+        # leaves the caller's transaction usable
+        {
+            Datasource ds = connection();
+            on_exit ds.rollback();
+            ds.exec("create temporary table t10280_tx_ok (n int)");
+            ds.exec("insert into t10280_tx_ok values (1)");
+            assertThrows("DBI:PGSQL:TYPE-ERROR", "ev_action", \ds.selectRow(),
+                ("select ev_action from pg_catalog.pg_rewrite limit 1"));
+            # The transaction must still be active and usable
+            ds.exec("insert into t10280_tx_ok values (2)");
+            assertEq(2, ds.selectRow("select count(*) as c from t10280_tx_ok").c);
+        }
+
+        # In autocommit mode: error is raised cleanly and the next statement succeeds
+        {
+            Datasource ds = connection(True);
+            assertThrows("DBI:PGSQL:TYPE-ERROR", "ev_action", \ds.selectRow(),
+                ("select ev_action from pg_catalog.pg_rewrite limit 1"));
+            assertEq(1, ds.selectRow("select 1 as n").n);
+        }
+    }
+
+    voidDomainAndSearchPathTest() {
+        Datasource ds = connection();
+        on_exit ds.rollback();
+
+        # void result returns empty string
+        hash<auto> vr = ds.selectRow("select pg_notify('t10280_void_ch', '') as v");
+        assertEq("", vr.v);
+        assertEq("string", vr.v.type());
+
+        # array of domain over int returns list of strings (with NULL preserved)
+        ds.exec("create domain pg_temp.t10280_posint as int check (value > 0)");
+        hash<auto> dr = ds.selectRow("select array[5, null]::pg_temp.t10280_posint[] as a");
+        assertEq(("5", NULL), dr.a);
+        assertEq("string", dr.a[0].type());
+
+        # restricted search_path without pg_catalog in front still resolves pg_type metadata
+        ds.exec("set local search_path = pg_temp");
+        hash<auto> sr = ds.selectRow("select '[1,5)'::pg_catalog.int4range as rg, "
+            "array['[1,5)'::pg_catalog.int4range, null] as rga");
+        assertEq("[1,5)", sr.rg);
+        assertEq(("[1,5)", NULL), sr.rga);
+    }
+}

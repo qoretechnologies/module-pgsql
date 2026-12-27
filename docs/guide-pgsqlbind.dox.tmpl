@@ -126,4 +126,20 @@
     |\c POLYGON|\c string|in PostgreSQL text format for polygons <tt>((n,n),...)</tt>
     |\c CIRCLE|\c string|format: <tt><(n,n),n></tt>
     |\c UUID|\c string|format: <tt>xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</tt>
+    |\c VOID|\c string|empty string (\c "")
+    |Other scalar types (enumerations, composite types, ranges, \c TSVECTOR, anonymous \c RECORD, etc.)|\c string|returned in PostgreSQL's text output format (the same text that \c psql displays); \c NULL values are returned as \c NULL
+    |Arrays of other types|\c list|returned as a %Qore list (or nested lists for multidimensional arrays) of strings in PostgreSQL's text output format, with \c NULL elements preserved as \c NULL and empty arrays as an empty list
+
+    @note For columns whose type is not decoded natively by the driver, values are converted to PostgreSQL text when
+    the statement is executed (before rows are fetched), so a conversion error for a type that PostgreSQL cannot
+    receive back (such as \c pg_node_tree) is raised by the execute call rather than during fetch (while leaving an
+    open transaction usable; if conversion ends due to \c query-timeout or thread cancellation, the savepoint rollback
+    may also be refused and the transaction stays aborted, as after any cancelled query). Inside an open transaction, a
+    statement with unknown columns makes four additional server round-trips (type metadata lookup, savepoint, batched
+    conversion, and savepoint release), plus one per additional conversion batch of 512 values or 8 MiB. Formatted text
+    for each anonymous \c RECORD value or nested \c RECORD array value is limited to 64 MiB (67,108,864 bytes) and
+    nesting depth 64; exceeding either raises \c DBI:PGSQL:TYPE-ERROR. Anonymous \c RECORD quoting inspects ASCII
+    delimiter bytes and assumes an ASCII-safe client encoding (all encodings mapped by the driver — \c UTF8,
+    \c ISO-8859-*, \c SQL_ASCII, \c KOI8-*, and \c WIN1250 through \c WIN1258 — are ASCII-safe; non-mapped encodings
+    where a multibyte trail byte can be \c \\, such as \c SJIS, \c GBK, \c BIG5, or \c UHC, are not handled specially).
 */

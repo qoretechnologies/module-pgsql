@@ -193,23 +193,41 @@ class PgsqlCommitLostConnectionTest inherits QUnit::Test {
         Datasource ds(ds_opts);
         on_exit ds.close();
         ds.setAutoCommit(True);
-        string typ = schema_name + ".test_enum";
-        ds.execRaw(sprintf("create type %s as enum ('val')", typ));
-        string sql = sprintf("insert into %s values (3) returning 'val'::%s", table_name, typ);
-        SQLStatement stmt(ds);
-        on_exit stmt.rollback();
-        stmt.prepare(sql);
-        stmt.exec();
-        assertTrue(stmt.next());
+
+        # A type PostgreSQL cannot receive back (pg_node_tree) raises DBI:PGSQL:TYPE-ERROR after the
+        # autocommit INSERT has committed, so the error carries commit_outcome_unknown = True and the row is stored
+        string sql = sprintf("insert into %s values (3) returning "
+            "(select ev_action from pg_catalog.pg_rewrite limit 1) as act", table_name);
         *hash<ExceptionInfo> err;
-        try {
-            stmt.fetchRow();
-        } catch (hash<ExceptionInfo> ex) {
-            err = ex;
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.rollback();
+            stmt.prepare(sql);
+            try {
+                stmt.exec();
+                assertTrue(stmt.next());
+                stmt.fetchRow();
+            } catch (hash<ExceptionInfo> ex) {
+                err = ex;
+            }
         }
         assertEq("DBI:PGSQL:TYPE-ERROR", err.err);
         assertTrue(err.arg.commit_outcome_unknown);
         assertEq((3,), readIds());
+
+        # An enumeration column is now returned as its PostgreSQL text ('val') after a committed INSERT
+        string typ = schema_name + ".test_enum";
+        ds.execRaw(sprintf("create type %s as enum ('val')", typ));
+        string enum_sql = sprintf("insert into %s values (4) returning 'val'::%s as e", table_name, typ);
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.rollback();
+            stmt.prepare(enum_sql);
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq("val", stmt.fetchRow().e);
+        }
+        assertEq((3, 4), readIds());
     }
 
     preparedTest() {

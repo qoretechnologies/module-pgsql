@@ -1824,6 +1824,10 @@ void QorePgsqlStatement::reset() {
         res = 0;
     }
     money_frac_digits_read = false;
+    unknown_cols.clear();
+    unknown_texts.clear();
+    unknown_records.clear();
+    unknown_record_arrays.clear();
 
     if (allocated) {
         parambuf_list_t::iterator i = parambuf_list.begin();
@@ -1949,6 +1953,28 @@ QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
             }
             char* array_data = ((char*)data) + 12 + 8 * ndim;
             return getArray(ext_elem_oid, ext_arr_func, array_data, 0, ndim, dim);
+        }
+        // check pre-converted text fallback for types not decoded natively (qore#10280)
+        auto ui = unknown_cols.find(col);
+        if (ui != unknown_cols.end()) {
+            const UnknownColumnData& ucol = ui->second;
+            if (ucol.is_array) {
+                assert(static_cast<size_t>(row) < ucol.array_rows.size());
+                const UnknownArrayCell& cell = ucol.array_rows[row];
+                if (cell.dims.empty()) {
+                    return new QoreListNode(autoTypeInfo);
+                }
+                size_t elem_idx = 0;
+                QoreListNode* list = buildUnknownArrayList(cell, 0, elem_idx, xsink);
+                return *xsink ? QoreValue() : QoreValue(list);
+            }
+            assert(static_cast<size_t>(row) < ucol.scalar_rows.size());
+            const UnknownValueSlot& slot = ucol.scalar_rows[row];
+            if (slot.kind == UnknownSlotKind::Null) {
+                return null();
+            }
+            QoreStringNode* str = formatUnknownSlot(slot, xsink);
+            return *xsink ? QoreValue() : QoreValue(str);
         }
         xsink->raiseException("DBI:PGSQL:TYPE-ERROR", "don't know how to handle type ID: %d", type);
         return QoreValue();
@@ -3663,6 +3689,717 @@ int QorePgsqlStatement::checkResultMoney(ExceptionSink* xsink) {
     return 0;
 }
 
+bool QorePgsqlStatement::isKnownType(Oid oid) const {
+    if (data_map.find(oid) != data_map.end()) {
+        return true;
+    }
+    if (conn->getExtensionDataFunc(oid)) {
+        return true;
+    }
+    if (array_data_map.find(oid) != array_data_map.end()) {
+        return true;
+    }
+    int ext_elem_oid;
+    qore_pg_data_func_t ext_arr_func;
+    return conn->getExtensionArrayDataFunc(oid, ext_elem_oid, ext_arr_func);
+}
+
+static int qpg_append_char_checked(std::string& out, char c, size_t max_len, ExceptionSink* xsink) {
+    if (out.size() >= max_len) {
+        xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+            "formatted text of anonymous record or array exceeds limit (%zu bytes)", max_len);
+        return -1;
+    }
+    out.push_back(c);
+    return 0;
+}
+
+static int qpg_append_str_checked(std::string& out, const char* data, size_t len, size_t max_len,
+        ExceptionSink* xsink) {
+    if (len > max_len || out.size() > max_len - len) {
+        xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+            "formatted text of anonymous record or array exceeds limit (%zu bytes)", max_len);
+        return -1;
+    }
+    out.append(data, len);
+    return 0;
+}
+
+static int qpg_append_record_field(const std::string& val, std::string& out, size_t max_len, ExceptionSink* xsink) {
+    bool needs_quote = val.empty();
+    if (!needs_quote) {
+        for (unsigned char c : val) {
+            if (c == '"' || c == '\\' || c == '(' || c == ')' || c == ','
+                    || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                needs_quote = true;
+                break;
+            }
+        }
+    }
+    if (!needs_quote) {
+        return qpg_append_str_checked(out, val.data(), val.size(), max_len, xsink);
+    }
+    if (qpg_append_char_checked(out, '"', max_len, xsink)) {
+        return -1;
+    }
+    for (char c : val) {
+        if ((c == '"' || c == '\\') && qpg_append_char_checked(out, c, max_len, xsink)) {
+            return -1;
+        }
+        if (qpg_append_char_checked(out, c, max_len, xsink)) {
+            return -1;
+        }
+    }
+    return qpg_append_char_checked(out, '"', max_len, xsink);
+}
+
+static int qpg_append_array_elem(const std::string& val, std::string& out, size_t max_len, ExceptionSink* xsink) {
+    bool needs_quote = val.empty()
+        || (val.size() == 4 && (val[0] == 'N' || val[0] == 'n') && (val[1] == 'U' || val[1] == 'u')
+            && (val[2] == 'L' || val[2] == 'l') && (val[3] == 'L' || val[3] == 'l'));
+    if (!needs_quote) {
+        for (unsigned char c : val) {
+            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == ','
+                    || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                needs_quote = true;
+                break;
+            }
+        }
+    }
+    if (!needs_quote) {
+        return qpg_append_str_checked(out, val.data(), val.size(), max_len, xsink);
+    }
+    if (qpg_append_char_checked(out, '"', max_len, xsink)) {
+        return -1;
+    }
+    for (char c : val) {
+        if ((c == '"' || c == '\\') && qpg_append_char_checked(out, '\\', max_len, xsink)) {
+            return -1;
+        }
+        if (qpg_append_char_checked(out, c, max_len, xsink)) {
+            return -1;
+        }
+    }
+    return qpg_append_char_checked(out, '"', max_len, xsink);
+}
+
+int QorePgsqlStatement::formatUnknownRecordArray(const UnknownArrayCell& cell, size_t dim_idx, size_t& elem_idx,
+        std::string& out, ExceptionSink* xsink) const {
+    if (dim_idx == 0 && !cell.dims.empty() && cell.lbounds.size() == cell.dims.size()) {
+        bool need_dims = false;
+        for (size_t d = 0; d < cell.lbounds.size(); ++d) {
+            if (cell.lbounds[d] != 1) {
+                need_dims = true;
+                break;
+            }
+        }
+        if (need_dims) {
+            for (size_t d = 0; d < cell.dims.size(); ++d) {
+                int64 lb = cell.lbounds[d];
+                int64 ub = lb + cell.dims[d] - 1;
+                std::string prefix = "[" + std::to_string(lb) + ":" + std::to_string(ub) + "]";
+                if (qpg_append_str_checked(out, prefix.data(), prefix.size(), MaxUnknownRecordTextSize, xsink)) {
+                    return -1;
+                }
+            }
+            if (qpg_append_char_checked(out, '=', MaxUnknownRecordTextSize, xsink)) {
+                return -1;
+            }
+        }
+    }
+    if (qpg_append_char_checked(out, '{', MaxUnknownRecordTextSize, xsink)) {
+        return -1;
+    }
+    if (!cell.dims.empty()) {
+        int n = cell.dims[dim_idx];
+        for (int i = 0; i < n; ++i) {
+            if (i > 0 && qpg_append_char_checked(out, ',', MaxUnknownRecordTextSize, xsink)) {
+                return -1;
+            }
+            if (dim_idx + 1 < cell.dims.size()) {
+                if (formatUnknownRecordArray(cell, dim_idx + 1, elem_idx, out, xsink)) {
+                    return -1;
+                }
+            } else {
+                const UnknownValueSlot& slot = cell.elements[elem_idx++];
+                if (slot.kind == UnknownSlotKind::Null) {
+                    if (qpg_append_str_checked(out, "NULL", 4, MaxUnknownRecordTextSize, xsink)) {
+                        return -1;
+                    }
+                } else if (slot.kind == UnknownSlotKind::Record) {
+                    std::string rec_str;
+                    if (formatUnknownRecord(unknown_records[slot.index], rec_str, xsink)
+                            || qpg_append_array_elem(rec_str, out, MaxUnknownRecordTextSize, xsink)) {
+                        return -1;
+                    }
+                } else {
+                    if (qpg_append_array_elem(unknown_texts[slot.index], out, MaxUnknownRecordTextSize, xsink)) {
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return qpg_append_char_checked(out, '}', MaxUnknownRecordTextSize, xsink);
+}
+
+int QorePgsqlStatement::formatUnknownRecord(const UnknownRecordNode& rec, std::string& out,
+        ExceptionSink* xsink) const {
+    if (qpg_append_char_checked(out, '(', MaxUnknownRecordTextSize, xsink)) {
+        return -1;
+    }
+    for (size_t i = 0; i < rec.fields.size(); ++i) {
+        if (i > 0 && qpg_append_char_checked(out, ',', MaxUnknownRecordTextSize, xsink)) {
+            return -1;
+        }
+        const UnknownValueSlot& f = rec.fields[i];
+        if (f.kind == UnknownSlotKind::Null) {
+            // NULL field: empty unquoted slot
+            continue;
+        }
+        if (f.kind == UnknownSlotKind::Record) {
+            std::string nested;
+            if (formatUnknownRecord(unknown_records[f.index], nested, xsink)
+                    || qpg_append_record_field(nested, out, MaxUnknownRecordTextSize, xsink)) {
+                return -1;
+            }
+        } else if (f.kind == UnknownSlotKind::RecordArray) {
+            std::string arr_str;
+            size_t elem_idx = 0;
+            if (formatUnknownRecordArray(unknown_record_arrays[f.index], 0, elem_idx, arr_str, xsink)
+                    || qpg_append_record_field(arr_str, out, MaxUnknownRecordTextSize, xsink)) {
+                return -1;
+            }
+        } else {
+            if (qpg_append_record_field(unknown_texts[f.index], out, MaxUnknownRecordTextSize, xsink)) {
+                return -1;
+            }
+        }
+    }
+    return qpg_append_char_checked(out, ')', MaxUnknownRecordTextSize, xsink);
+}
+
+QoreStringNode* QorePgsqlStatement::formatUnknownSlot(const UnknownValueSlot& slot, ExceptionSink* xsink) const {
+    if (slot.kind == UnknownSlotKind::Record) {
+        std::string out;
+        if (formatUnknownRecord(unknown_records[slot.index], out, xsink)) {
+            return nullptr;
+        }
+        return new QoreStringNode(out.data(), out.size(), enc);
+    }
+    if (slot.kind == UnknownSlotKind::RecordArray) {
+        std::string out;
+        size_t elem_idx = 0;
+        if (formatUnknownRecordArray(unknown_record_arrays[slot.index], 0, elem_idx, out, xsink)) {
+            return nullptr;
+        }
+        return new QoreStringNode(out.data(), out.size(), enc);
+    }
+    const std::string& s = unknown_texts[slot.index];
+    return new QoreStringNode(s.data(), s.size(), enc);
+}
+
+QoreListNode* QorePgsqlStatement::buildUnknownArrayList(const UnknownArrayCell& cell, size_t dim_idx,
+        size_t& elem_idx, ExceptionSink* xsink) const {
+    ReferenceHolder<QoreListNode> l(new QoreListNode(autoTypeInfo), xsink);
+    int n = cell.dims[dim_idx];
+    if (dim_idx + 1 < cell.dims.size()) {
+        for (int i = 0; i < n; ++i) {
+            QoreListNode* sub = buildUnknownArrayList(cell, dim_idx + 1, elem_idx, xsink);
+            if (*xsink) {
+                return nullptr;
+            }
+            l->push(sub, nullptr);
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const UnknownValueSlot& slot = cell.elements[elem_idx++];
+            if (slot.kind == UnknownSlotKind::Null) {
+                l->push(null(), nullptr);
+            } else {
+                QoreStringNode* str = formatUnknownSlot(slot, xsink);
+                if (*xsink) {
+                    return nullptr;
+                }
+                l->push(str, nullptr);
+            }
+        }
+    }
+    return l.release();
+}
+
+int QorePgsqlStatement::checkResultUnknownTypes(ExceptionSink* xsink) {
+    unknown_cols.clear();
+    unknown_texts.clear();
+    unknown_records.clear();
+    unknown_record_arrays.clear();
+
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        return 0;
+    }
+    int ncols = PQnfields(res);
+    int nrows = PQntuples(res);
+    if (!ncols || !nrows) {
+        return 0;
+    }
+
+    // Find columns whose OID is not natively decoded and have at least one non-NULL value
+    std::vector<int> ucols;
+    std::unordered_set<Oid> unique_oids;
+    for (int j = 0; j < ncols; ++j) {
+        Oid oid = PQftype(res, j);
+        if (isKnownType(oid)) {
+            continue;
+        }
+        bool any_non_null = false;
+        for (int r = 0; r < nrows; ++r) {
+            if (!PQgetisnull(res, r, j)) {
+                any_non_null = true;
+                break;
+            }
+        }
+        if (any_non_null) {
+            ucols.push_back(j);
+            unique_oids.insert(oid);
+        }
+    }
+    if (ucols.empty()) {
+        return 0;
+    }
+
+    // Query pg_type once for all unknown column OIDs (and their element OIDs if arrays),
+    // with all types and operators explicitly qualified in pg_catalog so search_path cannot hijack them
+    struct PgTypeMeta {
+        bool is_array = false;
+        Oid elem_oid = 0;
+        bool has_recv = false;
+    };
+    std::unordered_map<Oid, PgTypeMeta> type_meta;
+    {
+        std::string oid_list;
+        for (Oid oid : unique_oids) {
+            if (!oid_list.empty()) {
+                oid_list.push_back(',');
+            }
+            oid_list.append(std::to_string(oid));
+        }
+        std::string oid_arr = "'{" + oid_list + "}'::pg_catalog.oid[]";
+        std::string sql = "select oid::pg_catalog.text, "
+            "(typinput operator(pg_catalog.=) 'pg_catalog.array_in'::pg_catalog.regproc "
+            "and typreceive operator(pg_catalog.=) 'pg_catalog.array_recv'::pg_catalog.regproc "
+            "and typelem operator(pg_catalog.<>) 0::pg_catalog.oid)::pg_catalog.int4::pg_catalog.text, "
+            "typelem::pg_catalog.text, "
+            "(typreceive operator(pg_catalog.<>) 0::pg_catalog.regproc)::pg_catalog.int4::pg_catalog.text "
+            "from pg_catalog.pg_type where oid operator(pg_catalog.=) any (" + oid_arr
+            + ") or oid operator(pg_catalog.=) any (array(select typelem from pg_catalog.pg_type "
+            "where oid operator(pg_catalog.=) any (" + oid_arr
+            + ") and typelem operator(pg_catalog.<>) 0::pg_catalog.oid))";
+        std::unique_ptr<PGresult, decltype(&PQclear)> mres(
+            conn->execQuery(sql.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0, xsink), PQclear);
+        if (*xsink || !mres || PQresultStatus(mres.get()) != PGRES_TUPLES_OK) {
+            if (!*xsink) {
+                xsink->raiseException("DBI:PGSQL:ERROR",
+                    "error querying pg_type metadata for unknown result column types");
+            }
+            return -1;
+        }
+        for (int r = 0, re = PQntuples(mres.get()); r < re; ++r) {
+            Oid oid = static_cast<Oid>(strtoul(PQgetvalue(mres.get(), r, 0), nullptr, 10));
+            bool is_arr = atoi(PQgetvalue(mres.get(), r, 1)) != 0;
+            Oid elem = static_cast<Oid>(strtoul(PQgetvalue(mres.get(), r, 2), nullptr, 10));
+            bool has_recv = atoi(PQgetvalue(mres.get(), r, 3)) != 0;
+            PgTypeMeta meta;
+            meta.is_array = (oid == QPGT_RECORDARRAYOID) || is_arr;
+            meta.elem_oid = (oid == QPGT_RECORDARRAYOID) ? RECORDOID : elem;
+            meta.has_recv = has_recv;
+            type_meta[oid] = meta;
+        }
+    }
+
+    struct BinItem {
+        Oid oid;
+        const char* data;
+        int len;
+        int col;
+    };
+    std::vector<BinItem> batch_items;
+
+    constexpr int MaxRecordDepth = 64;
+    std::function<int(const char*, int, int, int)> decode_record;
+    std::function<int(const char*, int, Oid, Oid, int, int, UnknownArrayCell&)> decode_array =
+            [&](const char* data, int len, Oid col_oid, Oid default_elem_oid, int col, int depth,
+                UnknownArrayCell& cell) -> int {
+        if (depth > MaxRecordDepth) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s' (type ID %u): anonymous record/array nesting depth exceeds limit (%d)",
+                PQfname(res, col), col_oid, MaxRecordDepth);
+            return -1;
+        }
+        if (len < 12) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s' (type ID %u): malformed binary array payload (length %d)",
+                PQfname(res, col), col_oid, len);
+            return -1;
+        }
+        uint32_t raw_ndim, raw_elem_oid;
+        memcpy(&raw_ndim, data, 4);
+        memcpy(&raw_elem_oid, data + 8, 4);
+        int32_t ndim = static_cast<int32_t>(ntohl(raw_ndim));
+        Oid wire_elem_oid = static_cast<Oid>(ntohl(raw_elem_oid));
+        if (!wire_elem_oid) {
+            wire_elem_oid = default_elem_oid;
+        }
+        if (ndim == 0) {
+            return 0;
+        }
+        if (ndim < 0 || ndim > 64 || len < 12 + 8 * ndim) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s' (type ID %u): malformed binary array dimensions (%d)",
+                PQfname(res, col), col_oid, ndim);
+            return -1;
+        }
+        const char* ptr = data + 12;
+        const char* end = data + len;
+        std::vector<int> dims(static_cast<size_t>(ndim));
+        std::vector<int> lbounds(static_cast<size_t>(ndim));
+        size_t total_elems = 1;
+        for (int d = 0; d < ndim; ++d) {
+            uint32_t raw_dim, raw_lb;
+            memcpy(&raw_dim, ptr, 4);
+            memcpy(&raw_lb, ptr + 4, 4);
+            ptr += 8;
+            int32_t dim = static_cast<int32_t>(ntohl(raw_dim));
+            int32_t lb = static_cast<int32_t>(ntohl(raw_lb));
+            if (dim < 0 || (dim > 0 && total_elems > SIZE_MAX / static_cast<size_t>(dim))) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s' (type ID %u): invalid binary array dimension (%d)",
+                    PQfname(res, col), col_oid, dim);
+                return -1;
+            }
+            dims[d] = dim;
+            lbounds[d] = lb;
+            total_elems *= static_cast<size_t>(dim);
+        }
+        // Treat an array with any zero-length dimension as empty without allocating nested lists
+        if (total_elems == 0) {
+            cell.dims.clear();
+            cell.lbounds.clear();
+            cell.elements.clear();
+            return 0;
+        }
+        // Validate element count against remaining payload bytes before allocating (each element has a 4-byte length)
+        if (total_elems > static_cast<size_t>(end - ptr) / 4) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s' (type ID %u): binary array element count (%zu) exceeds payload size",
+                PQfname(res, col), col_oid, total_elems);
+            return -1;
+        }
+        cell.dims = std::move(dims);
+        cell.lbounds = std::move(lbounds);
+        cell.elements.resize(total_elems);
+        for (size_t e = 0; e < total_elems; ++e) {
+            if (end - ptr < 4) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s' (type ID %u): truncated binary array element header",
+                    PQfname(res, col), col_oid);
+                return -1;
+            }
+            uint32_t raw_elen;
+            memcpy(&raw_elen, ptr, 4);
+            ptr += 4;
+            int32_t elen = static_cast<int32_t>(ntohl(raw_elen));
+            if (elen == -1) {
+                cell.elements[e] = UnknownValueSlot{-1, UnknownSlotKind::Null};
+                continue;
+            }
+            if (elen < 0 || elen > end - ptr) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s' (type ID %u): truncated binary array element value",
+                    PQfname(res, col), col_oid);
+                return -1;
+            }
+            if (wire_elem_oid == RECORDOID) {
+                int rec_idx = decode_record(ptr, elen, col, depth + 1);
+                if (rec_idx < 0) {
+                    return -1;
+                }
+                cell.elements[e] = UnknownValueSlot{rec_idx, UnknownSlotKind::Record};
+            } else {
+                int item_idx = static_cast<int>(batch_items.size());
+                batch_items.push_back(BinItem{wire_elem_oid, ptr, elen, col});
+                cell.elements[e] = UnknownValueSlot{item_idx, UnknownSlotKind::Text};
+            }
+            ptr += elen;
+        }
+        return 0;
+    };
+
+    // Helper to decode a binary anonymous RECORDOID (2249) payload recursively
+    decode_record = [&](const char* data, int len, int col, int depth) -> int {
+        if (depth > MaxRecordDepth) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s': anonymous record nesting depth exceeds limit (%d)",
+                PQfname(res, col), MaxRecordDepth);
+            return -1;
+        }
+        if (len < 4) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s': malformed binary record payload (length %d)",
+                PQfname(res, col), len);
+            return -1;
+        }
+        uint32_t raw_nfields;
+        memcpy(&raw_nfields, data, 4);
+        int32_t nfields = static_cast<int32_t>(ntohl(raw_nfields));
+        // Validate field count against remaining payload bytes before allocating (each field has an 8-byte header)
+        if (nfields < 0 || static_cast<size_t>(nfields) > static_cast<size_t>(len - 4) / 8) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s': malformed binary record field count (%d) for payload length %d",
+                PQfname(res, col), nfields, len);
+            return -1;
+        }
+        const char* ptr = data + 4;
+        const char* end = data + len;
+        int rec_idx = static_cast<int>(unknown_records.size());
+        unknown_records.emplace_back();
+        unknown_records[rec_idx].fields.resize(static_cast<size_t>(nfields));
+        for (int32_t f = 0; f < nfields; ++f) {
+            if (end - ptr < 8) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s': truncated binary record field header", PQfname(res, col));
+                return -1;
+            }
+            uint32_t raw_oid, raw_flen;
+            memcpy(&raw_oid, ptr, 4);
+            memcpy(&raw_flen, ptr + 4, 4);
+            ptr += 8;
+            Oid foid = static_cast<Oid>(ntohl(raw_oid));
+            int32_t flen = static_cast<int32_t>(ntohl(raw_flen));
+            if (flen == -1) {
+                unknown_records[rec_idx].fields[f] = UnknownValueSlot{-1, UnknownSlotKind::Null};
+                continue;
+            }
+            if (flen < 0 || flen > end - ptr) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s': truncated binary record field value", PQfname(res, col));
+                return -1;
+            }
+            if (foid == RECORDOID) {
+                int nested_idx = decode_record(ptr, flen, col, depth + 1);
+                if (nested_idx < 0) {
+                    return -1;
+                }
+                unknown_records[rec_idx].fields[f] = UnknownValueSlot{nested_idx, UnknownSlotKind::Record};
+            } else if (foid == QPGT_RECORDARRAYOID) {
+                // Decode into a local UnknownArrayCell before storing in unknown_record_arrays so
+                // recursive emplace_back() calls cannot invalidate the reference
+                int arr_idx = static_cast<int>(unknown_record_arrays.size());
+                unknown_record_arrays.emplace_back();
+                UnknownArrayCell local_cell;
+                if (decode_array(ptr, flen, QPGT_RECORDARRAYOID, RECORDOID, col, depth + 1, local_cell)) {
+                    return -1;
+                }
+                unknown_record_arrays[arr_idx] = std::move(local_cell);
+                unknown_records[rec_idx].fields[f] = UnknownValueSlot{arr_idx, UnknownSlotKind::RecordArray};
+            } else {
+                int item_idx = static_cast<int>(batch_items.size());
+                batch_items.push_back(BinItem{foid, ptr, flen, col});
+                unknown_records[rec_idx].fields[f] = UnknownValueSlot{item_idx, UnknownSlotKind::Text};
+            }
+            ptr += flen;
+        }
+        return rec_idx;
+    };
+
+    // Collect all binary items to convert across all unknown columns and rows
+    for (int col : ucols) {
+        Oid col_oid = PQftype(res, col);
+        auto mi = type_meta.find(col_oid);
+        if (mi == type_meta.end()) {
+            xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                "column '%s': don't know how to handle type ID: %u", PQfname(res, col), col_oid);
+            return -1;
+        }
+        const PgTypeMeta& meta = mi->second;
+        if (meta.is_array) {
+            Oid elem_oid = meta.elem_oid;
+            if (elem_oid != RECORDOID) {
+                auto emi = type_meta.find(elem_oid);
+                if (emi == type_meta.end() || !emi->second.has_recv) {
+                    xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                        "column '%s': don't know how to handle type ID: %u", PQfname(res, col), col_oid);
+                    return -1;
+                }
+            }
+            UnknownColumnData ucol;
+            ucol.is_array = true;
+            ucol.array_rows.resize(static_cast<size_t>(nrows));
+            for (int r = 0; r < nrows; ++r) {
+                if (PQgetisnull(res, r, col)) {
+                    continue;
+                }
+                if (decode_array(PQgetvalue(res, r, col), PQgetlength(res, r, col), col_oid, elem_oid, col, 0,
+                        ucol.array_rows[r])) {
+                    return -1;
+                }
+            }
+            unknown_cols[col] = std::move(ucol);
+        } else if (col_oid == RECORDOID) {
+            UnknownColumnData ucol;
+            ucol.is_array = false;
+            ucol.scalar_rows.resize(static_cast<size_t>(nrows));
+            for (int r = 0; r < nrows; ++r) {
+                if (PQgetisnull(res, r, col)) {
+                    continue;
+                }
+                int rec_idx = decode_record(PQgetvalue(res, r, col), PQgetlength(res, r, col), col, 0);
+                if (rec_idx < 0) {
+                    return -1;
+                }
+                ucol.scalar_rows[r] = UnknownValueSlot{rec_idx, UnknownSlotKind::Record};
+            }
+            unknown_cols[col] = std::move(ucol);
+        } else {
+            if (!meta.has_recv) {
+                xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                    "column '%s': don't know how to handle type ID: %u", PQfname(res, col), col_oid);
+                return -1;
+            }
+            UnknownColumnData ucol;
+            ucol.is_array = false;
+            ucol.scalar_rows.resize(static_cast<size_t>(nrows));
+            for (int r = 0; r < nrows; ++r) {
+                if (PQgetisnull(res, r, col)) {
+                    continue;
+                }
+                int item_idx = static_cast<int>(batch_items.size());
+                batch_items.push_back(BinItem{col_oid, PQgetvalue(res, r, col), PQgetlength(res, r, col), col});
+                ucol.scalar_rows[r] = UnknownValueSlot{item_idx, UnknownSlotKind::Text};
+            }
+            unknown_cols[col] = std::move(ucol);
+        }
+    }
+
+    if (batch_items.empty()) {
+        return 0;
+    }
+
+    // Protect an open transaction with a savepoint around server-side conversion so a type whose
+    // typreceive rejects input (e.g. pg_node_tree) does not abort the caller's transaction
+    bool use_savepoint = conn->serverInTransaction();
+    if (use_savepoint) {
+        std::unique_ptr<PGresult, decltype(&PQclear)> spres(
+            conn->execQuery("savepoint qore_pgsql_unknown_conv", 0, nullptr, nullptr, nullptr, nullptr, 0, xsink),
+            PQclear);
+        if (*xsink || !spres || PQresultStatus(spres.get()) != PGRES_COMMAND_OK) {
+            if (!*xsink) {
+                xsink->raiseException("DBI:PGSQL:ERROR",
+                    "error creating savepoint for unknown column conversion");
+            }
+            return -1;
+        }
+    }
+
+    auto cleanup_savepoint = [&](bool rollback) {
+        if (!use_savepoint) {
+            return;
+        }
+        ExceptionSink sp_xsink;
+        if (rollback) {
+            std::unique_ptr<PGresult, decltype(&PQclear)> rres(
+                conn->execQuery("rollback to savepoint qore_pgsql_unknown_conv",
+                    0, nullptr, nullptr, nullptr, nullptr, 0, &sp_xsink), PQclear);
+            sp_xsink.clear();
+        }
+        std::unique_ptr<PGresult, decltype(&PQclear)> lres(
+            conn->execQuery("release savepoint qore_pgsql_unknown_conv",
+                0, nullptr, nullptr, nullptr, nullptr, 0, &sp_xsink), PQclear);
+        sp_xsink.clear();
+    };
+
+    // Convert collected binary items to PostgreSQL text in batches capped at 512 values or 8 MiB
+    unknown_texts.resize(batch_items.size());
+    constexpr size_t BatchSize = 512;
+    constexpr size_t BatchMaxBytes = 8 * 1024 * 1024;
+    std::vector<Oid> ptypes;
+    std::vector<const char*> pvals;
+    std::vector<int> plens;
+    std::vector<int> pfmts;
+    size_t start = 0;
+    while (start < batch_items.size()) {
+        size_t count = 0;
+        size_t batch_bytes = 0;
+        while (start + count < batch_items.size() && count < BatchSize) {
+            size_t item_len = static_cast<size_t>(batch_items[start + count].len);
+            if (count > 0 && batch_bytes + item_len > BatchMaxBytes) {
+                break;
+            }
+            batch_bytes += item_len;
+            ++count;
+        }
+        ptypes.resize(count);
+        pvals.resize(count);
+        plens.resize(count);
+        pfmts.assign(count, 1);
+        std::string sql = "select ";
+        for (size_t k = 0; k < count; ++k) {
+            if (k > 0) {
+                sql.append(",");
+            }
+            sql.push_back('$');
+            sql.append(std::to_string(k + 1));
+            const BinItem& item = batch_items[start + k];
+            ptypes[k] = item.oid;
+            pvals[k] = item.data;
+            plens[k] = item.len;
+        }
+        std::unique_ptr<PGresult, decltype(&PQclear)> tres(
+            conn->execQuery(sql.c_str(), static_cast<int>(count), ptypes.data(), pvals.data(),
+                plens.data(), pfmts.data(), 0, xsink), PQclear);
+        if (*xsink || !tres || PQresultStatus(tres.get()) != PGRES_TUPLES_OK
+                || PQntuples(tres.get()) != 1 || PQnfields(tres.get()) != static_cast<int>(count)) {
+            cleanup_savepoint(true);
+            if (!*xsink) {
+                // Name the affected column(s) and type OID(s)
+                std::unordered_set<int> seen_cols;
+                std::string col_desc;
+                for (size_t k = 0; k < count; ++k) {
+                    int c = batch_items[start + k].col;
+                    if (seen_cols.insert(c).second) {
+                        if (!col_desc.empty()) {
+                            col_desc.append(", ");
+                        }
+                        col_desc.push_back('\'');
+                        col_desc.append(PQfname(res, c));
+                        col_desc.append("' (type ID ");
+                        col_desc.append(std::to_string(PQftype(res, c)));
+                        col_desc.push_back(')');
+                    }
+                }
+                const char* err_msg = tres ? PQresultErrorMessage(tres.get()) : nullptr;
+                if (err_msg && *err_msg) {
+                    QoreString msg(err_msg);
+                    msg.chomp();
+                    xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                        "cannot convert column %s to text: %s", col_desc.c_str(), msg.c_str());
+                } else {
+                    xsink->raiseException("DBI:PGSQL:TYPE-ERROR",
+                        "cannot convert column %s to text", col_desc.c_str());
+                }
+            }
+            return -1;
+        }
+        for (size_t k = 0; k < count; ++k) {
+            unknown_texts[start + k].assign(PQgetvalue(tres.get(), 0, static_cast<int>(k)),
+                static_cast<size_t>(PQgetlength(tres.get(), 0, static_cast<int>(k))));
+        }
+        start += count;
+    }
+
+    cleanup_savepoint(false);
+    return 0;
+}
+
 int QorePgsqlStatement::addMoney(QoreValue v, parambuf* pb, ExceptionSink* xsink) {
     // bound as an int8 in the smallest unit of the session's currency, the binary format of money, so that the value
     // does not depend on how the session's lc_monetary setting formats numbers
@@ -4144,7 +4881,10 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
         if (conn->checkSessionTimeZone(xsink)) {
             return -1;
         }
-        return checkResultMoney(xsink);
+        if (checkResultMoney(xsink)) {
+            return -1;
+        }
+        return checkResultUnknownTypes(xsink);
     }
 
     bool lost_connection = false;
@@ -4235,7 +4975,7 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
     if (PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
         return -1;
     }
-    if (!result && checkResultMoney(xsink)) {
+    if (!result && (checkResultMoney(xsink) || checkResultUnknownTypes(xsink))) {
         return -1;
     }
     return result;

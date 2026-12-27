@@ -275,6 +275,7 @@ typedef unsigned char NumericDigit;
 #define QPGT_TIMESTAMPARRAYOID    1115
 #define QPGT_DATEARRAYOID         1182
 #define QPGT_TIMEARRAYOID         1183
+#define QPGT_RECORDARRAYOID       2287
 #define QPGT_TIMESTAMPTZARRAYOID  1185
 #define QPGT_INTERVALARRAYOID     1187
 #define QPGT_NUMERICARRAYOID      1231
@@ -1401,6 +1402,48 @@ protected:
     DLLLOCAL int addMoney(QoreValue v, parambuf* pb, ExceptionSink* xsink);
     //! reads the number of fractional digits of money values if the result has money columns
     DLLLOCAL int checkResultMoney(ExceptionSink* xsink);
+    //! converts binary values of columns whose type OID is not decoded natively into their PostgreSQL text form (qore#10280)
+    DLLLOCAL int checkResultUnknownTypes(ExceptionSink* xsink);
+    //! returns true if the driver decodes \a oid natively (scalar, extension, or array)
+    DLLLOCAL bool isKnownType(Oid oid) const;
+    //! pre-converted text values for columns whose type OID is not decoded natively (qore#10280)
+    static constexpr size_t MaxUnknownRecordTextSize = 64 * 1024 * 1024;
+    enum class UnknownSlotKind : uint8_t {
+        Null = 0,
+        Text = 1,
+        Record = 2,
+        RecordArray = 3,
+    };
+    struct UnknownValueSlot {
+        int index = -1;
+        UnknownSlotKind kind = UnknownSlotKind::Null;
+    };
+    struct UnknownRecordNode {
+        std::vector<UnknownValueSlot> fields;
+    };
+    struct UnknownArrayCell {
+        std::vector<int> dims;
+        std::vector<int> lbounds;
+        std::vector<UnknownValueSlot> elements;
+    };
+    struct UnknownColumnData {
+        bool is_array = false;
+        //! indexed by row (for scalar columns)
+        std::vector<UnknownValueSlot> scalar_rows;
+        //! indexed by row (for array columns)
+        std::vector<UnknownArrayCell> array_rows;
+    };
+    std::unordered_map<int, UnknownColumnData> unknown_cols;
+    std::vector<std::string> unknown_texts;
+    std::vector<UnknownRecordNode> unknown_records;
+    std::vector<UnknownArrayCell> unknown_record_arrays;
+
+    DLLLOCAL QoreStringNode* formatUnknownSlot(const UnknownValueSlot& slot, ExceptionSink* xsink) const;
+    DLLLOCAL int formatUnknownRecord(const UnknownRecordNode& rec, std::string& out, ExceptionSink* xsink) const;
+    DLLLOCAL int formatUnknownRecordArray(const UnknownArrayCell& cell, size_t dim_idx, size_t& elem_idx,
+        std::string& out, ExceptionSink* xsink) const;
+    DLLLOCAL QoreListNode* buildUnknownArrayList(const UnknownArrayCell& cell, size_t dim_idx, size_t& elem_idx,
+        ExceptionSink* xsink) const;
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);

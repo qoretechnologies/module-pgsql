@@ -5,6 +5,11 @@
     @tableofcontents
 
     @section pgsql313 pgsql Driver Version 3.13
+    - columns of PostgreSQL types not decoded natively by the driver (including enumerations, composite types, ranges,
+      \c tsvector, \c void, and anonymous \c record values) are now returned in PostgreSQL's text output format, and
+      arrays of such types are returned as lists of text values; inside a transaction this adds four server round-trips
+      (plus one per additional batch) for statements that return such columns (see @ref pgsql_to_qore)
+      (<a href="https://github.com/qoretechnologies/qore/issues/10280">qore issue 10280</a>)
     - a connection that code in a sandbox has configured uses only the values given in the datasource and none of the
       process: libpq's environment variables and the files of the user are not used, and an error names the value that is
       missing; over a UNIX socket, it needs a login with a password; what the process demands of its connections (TLS,
