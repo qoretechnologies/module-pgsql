@@ -73,10 +73,14 @@ class PgsqlCopyCancelTest inherits QUnit::Test {
                     phase = writing ? "write" : "result";
                     entered.push(True);
                     if (writing) {
-                        ds.bulkLoadRows({"val": payload});
-                        phase = "result";
+                        # Keep feeding COPY blocks until cancellation or timeout interrupts the write, so the
+                        # write phase cannot finish before cancellation regardless of CPU speed or socket buffers.
+                        while (True) {
+                            ds.bulkLoadRows({"val": payload});
+                        }
+                    } else {
+                        ds.bulkLoadEnd(True);
                     }
-                    ds.bulkLoadEnd(True);
                 }
                 done.push(("completed", phase));
             } catch (hash<ExceptionInfo> ex) {

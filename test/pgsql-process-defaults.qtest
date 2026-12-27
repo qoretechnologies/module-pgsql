@@ -1457,15 +1457,27 @@ Datasource sub configure(hash<auto> config) {
 
     #! the driver starts again with the other hosts after a time limit
     testTimeout() {
-        # accepts connections in the system and never answers
+        # accepts connections in the system and never answers; Linux routes all of 127.0.0.0/8 to loopback, while
+        # macOS configures only 127.0.0.1 on lo0 by default, so fall back to IPv6 loopback (::1) when 127.0.0.2
+        # cannot be bound
+        string silent_host = "127.0.0.2";
         Socket silent();
-        silent.bindINET("127.0.0.2", listener.port, True);
+        try {
+            silent.bindINET(silent_host, listener.port, True);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "SOCKET-BIND-ERROR") {
+                silent_host = "::1";
+                silent.bindINET(silent_host, listener.port, True);
+            } else {
+                rethrow;
+            }
+        }
         silent.listen();
         on_exit silent.close();
         map setenv($1.key, $1.value), Shown.pairIterator();
         setenv("PGPASSWORD", Mark + "-password");
         setenv("PGSSLMODE", "allow");
-        hash<auto> c = config({"host": "127.0.0.2,127.0.0.1",
+        hash<auto> c = config({"host": silent_host + ",127.0.0.1",
             "options": {"connect-timeout": 1, "application-name": ""}}) - "pass";
         hash<LoginInfo> info = open(c);
         assertEq(Mark + "-password", info.password);

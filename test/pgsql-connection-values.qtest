@@ -242,11 +242,16 @@ class PgsqlConnectionValuesTest inherits QUnit::Test {
 
     refusedNumericHost() {
         checkSetup();
-        # a bound socket that does not listen refuses connections
+        # On Linux, a bound TCP socket that does not listen refuses connections immediately with ECONNREFUSED;
+        # on macOS (Darwin), XNU silently drops SYNs to a bound non-listening TCP socket until ETIMEDOUT (~75s),
+        # whereas a closed ephemeral port refuses immediately with ECONNREFUSED on macOS.
         Socket sock();
         sock.bind("127.0.0.1:0", True);
         int port = sock.getSocketInfo().port;
         on_exit sock.close();
+        if (PlatformOS == "Darwin") {
+            sock.close();
+        }
         hash<ExceptionInfo> ex = expect("DBI:PGSQL:ERROR", sub () {
             Datasource ds(connstr(role, pass, cfg.db, "127.0.0.1", port));
             ds.open();
