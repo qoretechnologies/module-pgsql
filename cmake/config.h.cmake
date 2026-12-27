@@ -10,6 +10,8 @@
 #cmakedefine HAVE_PQLIBVERSION
 #cmakedefine HAVE_PQCONNINFO
 #cmakedefine HAVE_PQHOSTADDR
+#cmakedefine HAVE_PQSETSINGLEROWMODE
+#cmakedefine HAVE_PQSETCHUNKEDROWSMODE
 #cmakedefine HAVE_GCC_VISIBILITY
 
 #endif

@@ -466,6 +466,7 @@ static inline void assign_point(Point &p, Point *raw) {
 #define PGSQL_OPT_KEEPALIVES_COUNT    "keepalives-count"
 #define PGSQL_OPT_TX_LOCK_TIMEOUT     "transaction-lock-timeout-ms"
 #define PGSQL_OPT_QUERY_TIMEOUT       "query-timeout"
+#define PGSQL_OPT_MAX_RESPONSE_SIZE   "max_response_size"
 #define PGSQL_OPT_CONNECT_TIMEOUT     "connect-timeout"
 #define PGSQL_OPT_TCP_USER_TIMEOUT    "tcp-user-timeout"
 #define PGSQL_OPT_APPLICATION_NAME    "application-name"
@@ -579,6 +580,7 @@ protected:
     int opt_keepalives_interval = PGSQL_DEF_KEEPALIVES_INTERVAL;
     int opt_keepalives_count = PGSQL_DEF_KEEPALIVES_COUNT;
     int opt_query_timeout = 0;
+    int64 opt_max_response_size = 0;
     int opt_tx_lock_timeout = 0;
     // true while the waits for the server are limited without the option; see QpgWaitLimit
     bool limit_wait = false;
@@ -889,6 +891,16 @@ public:
             opt_query_timeout = static_cast<int>(timeout);
             return 0;
         }
+        if (!strcasecmp(opt, PGSQL_OPT_MAX_RESPONSE_SIZE)) {
+            int64 limit = val.getAsBigInt();
+            if (limit < 0) {
+                xsink->raiseException("DBI:PGSQL-OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                    static_cast<long long>(limit));
+                return -1;
+            }
+            opt_max_response_size = limit;
+            return 0;
+        }
         if (!strcasecmp(opt, PGSQL_OPT_CONNECT_TIMEOUT)) {
             opt_connect_timeout = static_cast<int>(val.getAsBigInt());
             return 0;
@@ -984,6 +996,8 @@ public:
             return static_cast<int64>(opt_tx_lock_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_QUERY_TIMEOUT))
             return static_cast<int64>(opt_query_timeout);
+        if (!strcasecmp(opt, PGSQL_OPT_MAX_RESPONSE_SIZE))
+            return opt_max_response_size;
         if (!strcasecmp(opt, PGSQL_OPT_TCP_USER_TIMEOUT))
             return static_cast<int64>(opt_tcp_user_timeout);
         if (!strcasecmp(opt, PGSQL_OPT_NO_PROCESS_DEFAULTS))
@@ -1090,6 +1104,10 @@ public:
 
     enum class Request { Execute, Prepare, Describe };
 
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return opt_max_response_size;
+    }
+
     //! Executes a synchronous query. A negative parameter count selects the simple-query protocol.
     /** Every send of the driver goes through here (statements, native COPY, bulk load, session settings): when the
         connection is found lost by a send and a transaction was open before it (the server's own report of the last
@@ -1097,11 +1115,13 @@ public:
         later statement runs in autocommit mode on the connection that is reset afterwards (qore#9602)
     */
     DLLLOCAL PGresult* execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request = Request::Execute);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink,
+        Request request = Request::Execute, bool enforce_size_limit = false, int* out_cmd_tuples = nullptr);
 
     //! the send itself of execQuery(), which records nothing
     DLLLOCAL PGresult* execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request);
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
+        bool enforce_size_limit = false, int* out_cmd_tuples = nullptr);
 
     //! raises DBI:PGSQL:CONNECTION-ERROR and returns true if the result of a send that does not reset the connection
     //! (native COPY, session settings) shows that the connection was lost with a transaction open (qore#9602)
@@ -1377,6 +1397,8 @@ protected:
     DLLLOCAL static qore_pg_array_data_map_t array_data_map;
 
     PGresult* res;
+    //! Preserved PQcmdTuples() count when rows were collected into a single PGresult via PQcopyResult (qore#10298)
+    int cmd_tuples = -1;
     int nParams, allocated;
     Oid *paramTypes;
     char **paramValues;

@@ -46,6 +46,8 @@ set(CMAKE_REQUIRED_LIBRARIES ${PostgreSQL_LIBRARY})
 check_cxx_symbol_exists(PQlibVersion libpq-fe.h HAVE_PQLIBVERSION)
 check_cxx_symbol_exists(PQconninfo libpq-fe.h HAVE_PQCONNINFO)
 check_cxx_symbol_exists(PQhostaddr libpq-fe.h HAVE_PQHOSTADDR)
+check_cxx_symbol_exists(PQsetSingleRowMode libpq-fe.h HAVE_PQSETSINGLEROWMODE)
+check_cxx_symbol_exists(PQsetChunkedRowsMode libpq-fe.h HAVE_PQSETCHUNKEDROWSMODE)
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_LIBRARIES)
 
