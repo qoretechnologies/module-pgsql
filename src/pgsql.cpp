@@ -582,9 +582,8 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
             return -1;
         }
         if (t.socket) {
-            QoreValue path = c->getKeyValue("socket");
-            if (path.getType() != NT_STRING
-                || (t.host + "/.s.PGSQL." + t.port) != path.get<const QoreStringNode>()->c_str()) {
+            QoreStringDataHelper path(c->getKeyValue("socket"));
+            if (path != t.host + "/.s.PGSQL." + t.port) {
                 xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the PostgreSQL connection "
                     "changed after they were checked against the sandbox");
                 return -1;
@@ -594,7 +593,7 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
             // check (qore#7603)
             {
                 std::string host;
-                if (pinned.add(ds, path.get<const QoreStringNode>()->c_str(), t.port, host, xsink)) {
+                if (pinned.add(ds, path.c_str(), t.port, host, xsink)) {
                     return -1;
                 }
                 add(host, "", t.port);
@@ -604,8 +603,8 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
             add(t.host, "", t.port);
             continue;
         }
-        QoreValue host = c->getKeyValue("host");
-        if (host.getType() != NT_STRING || (t.addr.empty() ? t.host : t.addr) != host.get<const QoreStringNode>()->c_str()
+        QoreStringDataHelper host(c->getKeyValue("host"));
+        if (host != (t.addr.empty() ? t.host : t.addr)
             || c->getKeyValue("port").getAsBigInt() != atoi(t.port.c_str())) {
             xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the PostgreSQL connection changed "
                 "after they were checked against the sandbox");
@@ -622,7 +621,9 @@ static int pgsql_checked_conninfo(Datasource* ds, const QoreListNode* checked, Q
         }
         ConstListIterator ai(addresses);
         while (ai.next()) {
-            add(t.host, ai.getValue().get<const QoreStringNode>()->c_str(), t.port);
+            QoreStringDataHelper addr(ai.getValue());
+            assert(addr);
+            add(t.host, addr.c_str(), t.port);
         }
     }
     pgsql_append_conninfo(lstr, "host", host_list.c_str());
