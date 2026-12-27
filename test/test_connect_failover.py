@@ -29,8 +29,52 @@ def error_codes(text):
     return re.findall(r'^(DBI:PGSQL:(?:ARRAY-BIND-ERROR|ARRAY-ERROR|BIND-ERROR|CONNECTION-ERROR|COPY-ERROR|ENCODING-ERROR|ERROR|EXEC-EXCEPTION|TIMEZONE-ERROR|TYPE-ERROR|UNKNOWN-CHARACTER-SET)|DATASOURCE-PARSE-ERROR|PARSE-ERROR|PARSE-EXCEPTION|LOAD-MODULE-ERROR): ', text, re.M)
 
 
+KNOWN_DIAGNOSTIC_PHRASES = (
+    'timeout expired',
+    'Connection refused',
+    'Operation timed out',
+    'Network is unreachable',
+    'No route to host',
+    'server closed the connection unexpectedly',
+    'could not translate host name',
+    'could not match',
+    'fixture authentication refused',
+    'password authentication failed',
+    'no password supplied',
+    'is not permitted to log in',
+    'does not exist',
+    'session is not read-only',
+    'session is not read-write',
+    'server is not in hot standby mode',
+    'could not make a writable connection',
+    'no suitable server found',
+    'too many clients already',
+    'the database system is starting up',
+    'the database system is shutting down',
+    'the database system is in recovery mode',
+    'SSL connection is required',
+    'error waiting for the connection',
+)
+
+
+def masked_desc(desc):
+    """Emit only known fixed diagnostic phrases so no address, port, user, password, or database can ever leak."""
+    if not isinstance(desc, str):
+        return desc
+    matched = [phrase for phrase in KNOWN_DIAGNOSTIC_PHRASES if phrase in desc]
+    return '; '.join(matched) if matched else '<redacted diagnostic>'
+
+
+def masked_result(result):
+    """A result to show in a failed assertion, keeping the error description with address, port, user and db masked."""
+    masked = dict(result)
+    if 'desc' in masked:
+        masked['desc'] = masked_desc(masked['desc'])
+    return masked
+
+
 def without_desc(result):
-    """A result to show in a failed assertion: the description of an error can hold the connection string."""
+    """Strip the description for exact equality comparisons against expected query results."""
     return {key: value for key, value in result.items() if key != 'desc'}
 
 
@@ -345,13 +389,34 @@ class ConnectFailoverTest(unittest.TestCase):
         return json.loads(results[0])
 
     def assertExactResult(self, expected, result):
-        # the description is compared by its presence: a failed assertion must not print it
-        self.assertEqual(expected, without_desc(result))
-        self.assertFalse('desc' in result, 'the result has an error description')
+        self.assertEqual(expected, without_desc(result), masked_result(result))
+        self.assertFalse('desc' in result, masked_result(result))
 
     def assertRejected(self, result):
-        self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), without_desc(result))
-        self.assertTrue('fixture authentication refused' in result.get('desc', ''), 'fixture authentication refused')
+        self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), masked_result(result))
+        self.assertTrue('fixture authentication refused' in result.get('desc', ''), masked_result(result))
+
+    def test_masked_desc_redacts_endpoint_and_login(self):
+        sample = (
+            'connection to server at "db.internal" (10.20.30.40), port 5432 failed: Connection refused\n'
+            'connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: timeout expired\n'
+            'FATAL:  password authentication failed for user "alice"\n'
+            'FATAL:  role "bob" is not permitted to log in\n'
+            'FATAL:  database "test"MARKER" does not exist\n'
+            "host=2001:db8::1 port=6432 user='test\\'MARKER' password=s3cr3t dbname=prod"
+        )
+        redacted = masked_desc(sample)
+        for secret in ('db.internal', '10.20.30.40', '5432', '/var/run/postgresql/.s.PGSQL.5432',
+                       'alice', 'bob', 'MARKER', '2001:db8::1', '6432', 's3cr3t', 'prod'):
+            self.assertNotIn(secret, redacted)
+        for reason in ('Connection refused', 'timeout expired', 'password authentication failed',
+                       'is not permitted to log in', 'does not exist'):
+            self.assertIn(reason, redacted)
+        # Escaped-quote parameter and completely unrecognized text must fall back without leaking markers
+        for unknown in ("user='test\\'MARKER'", 'unrecognized diagnostic with SECRET_MARKER'):
+            out = masked_desc(unknown)
+            self.assertEqual('<redacted diagnostic>', out)
+            self.assertNotIn('MARKER', out)
 
     def test_login_sqlstate(self):
         # Simulate shutdown, crash recovery and startup too, without disturbing a real server.
@@ -388,8 +453,8 @@ class ConnectFailoverTest(unittest.TestCase):
         with Listener() as first, Listener() as second:
             start = time.monotonic()
             result = self.connect([first.port, second.port])
-            self.assertEqual('DBI:PGSQL:ERROR', result.get('err'))
-            self.assertTrue('timeout expired' in result.get('desc', ''), 'timeout expired')
+            self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), masked_result(result))
+            self.assertTrue('timeout expired' in result.get('desc', ''), masked_result(result))
             self.assertGreaterEqual(time.monotonic() - start, 2)
             self.assertEqual(1, len(first.connections))
             self.assertEqual(1, len(second.connections))
@@ -522,7 +587,7 @@ class ConnectFailoverTest(unittest.TestCase):
         endpoint = self.databaseEndpoint()
         with Listener() as silent:
             result = self.connect([silent.port, endpoint['port']], '127.0.0.1,' + endpoint['host'],
-                                  PGSQL_TEST_REOPEN='1')
+                                  PGSQL_TEST_TIMEOUT='5', PGSQL_TEST_REOPEN='1')
             self.assertExactResult({'answer': 42}, result)
             self.assertEqual(2, len(silent.connections))
 
@@ -532,7 +597,7 @@ class ConnectFailoverTest(unittest.TestCase):
         with Listener() as silent:
             name = "failover's \\ application"
             result = self.connect([silent.port, endpoint['port']], '127.0.0.1,' + endpoint['host'],
-                                  PGAPPNAME=name, PGSQL_TEST_APPNAME='1')
+                                  PGSQL_TEST_TIMEOUT='5', PGAPPNAME=name, PGSQL_TEST_APPNAME='1')
             self.assertExactResult({'application_name': name}, result)
 
     @unittest.skipUnless(os.environ.get('QORE_DB_CONNSTR_PGSQL'), 'requires a disposable PostgreSQL database')
@@ -540,7 +605,7 @@ class ConnectFailoverTest(unittest.TestCase):
         endpoint = self.databaseEndpoint()
         with Listener() as silent:
             result = self.connect([silent.port, endpoint['port']], '127.0.0.1,' + endpoint['host'],
-                                  PGTARGETSESSIONATTRS='prefer-standby')
+                                  PGSQL_TEST_TIMEOUT='5', PGTARGETSESSIONATTRS='prefer-standby')
             self.assertExactResult({'answer': 42}, result)
 
     @unittest.skipUnless(os.environ.get('QORE_DB_CONNSTR_PGSQL'), 'requires a disposable PostgreSQL database')
@@ -548,9 +613,9 @@ class ConnectFailoverTest(unittest.TestCase):
         endpoint = self.databaseEndpoint()
         with Listener() as silent:
             result = self.connect([silent.port, endpoint['port']], '127.0.0.1,' + endpoint['host'],
-                                  PGTARGETSESSIONATTRS='read-only')
-            self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), without_desc(result))
-            self.assertTrue('session is not read-only' in result.get('desc', ''), 'session is not read-only')
+                                  PGSQL_TEST_TIMEOUT='5', PGTARGETSESSIONATTRS='read-only')
+            self.assertEqual('DBI:PGSQL:ERROR', result.get('err'), masked_result(result))
+            self.assertTrue('session is not read-only' in result.get('desc', ''), masked_result(result))
 
 
     def runStandbyProbe(self, proxy, in_transaction=False):
