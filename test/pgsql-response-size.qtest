@@ -73,6 +73,11 @@ class PgsqlResponseSizeTest inherits Test {
                 ++n;
             }
             assertEq(4, n);
+            # Reusing the statement for an empty PGRES_TUPLES_OK resets affectedRows() to 0
+            stmt.prepare("select 1 where false");
+            stmt.exec();
+            assertEq(0, stmt.affectedRows());
+            assertFalse(stmt.next());
         }
 
         hash<auto> cols = ds.select("select repeat('a', 100) as s from generate_series(1, 5)");

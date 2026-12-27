@@ -4572,7 +4572,9 @@ static uint64_t qpg_result_bytes(const PGresult* r) {
     return total;
 }
 
-//! Appends all rows of src into collected (creating collected with PG_COPYRES_ATTRS on the first row)
+//! Appends all rows of src into collected (creating collected with PG_COPYRES_ATTRS on the first row).
+//! Zero-column rows (e.g. SELECT FROM t) have no PQsetvalue() calls, so collected holds 0 rows while
+//! affectedRows() is preserved via out_cmd_tuples and hasResultData() is false.
 static bool qpg_append_result_rows(std::unique_ptr<PGresult, decltype(&PQclear)>& collected, const PGresult* src) {
     int nr = PQntuples(src);
     if (nr <= 0) {
@@ -4801,6 +4803,9 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
                     last = std::move(collected);
                     continue;
                 }
+                if (out_cmd_tuples) {
+                    *out_cmd_tuples = -1;
+                }
             } else if (status == PGRES_FATAL_ERROR || status == PGRES_COMMAND_OK || status == PGRES_EMPTY_QUERY) {
                 collected.reset();
                 if (out_cmd_tuples) {
@@ -4810,6 +4815,9 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
             }
             last.reset(result);
             if (pgsql_copy_result(status)) {
+                if (out_cmd_tuples) {
+                    *out_cmd_tuples = -1;
+                }
                 return last.release();
             }
             continue;
