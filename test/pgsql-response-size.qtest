@@ -1,0 +1,252 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%prepend-module-path "${SCRIPT_DIR}/../build-debug"
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+
+%exec-class PgsqlResponseSizeTest
+
+#! Tests the max_response_size option (qore#10298 commit 1)
+class PgsqlResponseSizeTest inherits Test {
+    constructor() : Test("PostgreSQL max_response_size", "1.0", \ARGV) {
+        addTestCase("option default, set/get, and validation", \optionTest());
+        addTestCase("small limit: just under and just over (select, selectRows, selectRow, exec, execRaw, SQLStatement)",
+            \boundaryTest());
+        addTestCase("large result stops early without reading the rest", \largeResultEarlyStopTest());
+        addTestCase("many NULL rows bounded by per-cell overhead", \nullRowsOverheadTest());
+        addTestCase("connection usability after limit error (autocommit and open transaction)", \recoveryTest());
+        addTestCase("unknown types (#10280) under max_response_size", \unknownTypesUnderLimitTest());
+        addTestCase("backwards compatibility: nested query, commit in next() loop, half-read close in tx",
+            \compatTest());
+        set_return_value(main());
+    }
+
+    private Datasource connection(bool autocommit = False) {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        if (autocommit) {
+            ds.setAutoCommit(True);
+        }
+        return ds;
+    }
+
+    optionTest() {
+        Datasource ds = connection();
+        ds.open();
+        on_exit ds.rollback();
+        assertEq(0, ds.getOption("max_response_size"));
+        ds.setOption("max_response_size", 4096);
+        assertEq(4096, ds.getOption("max_response_size"));
+        ds.setOption("max_response_size", 0);
+        assertEq(0, ds.getOption("max_response_size"));
+        assertThrows("DBI:PGSQL-OPTION-ERROR", "max_response_size", \ds.setOption(), ("max_response_size", -1));
+    }
+
+    boundaryTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        # Each row: 1 text column of 100 bytes + 8 bytes cell overhead = 108 bytes/row
+        # 5 rows = 540 bytes; 6 rows = 648 bytes
+        ds.setOption("max_response_size", 540);
+
+        # Exact limit (540 bytes) succeeds across selectRows, select, exec, execRaw, SQLStatement
+        list<hash<auto>> rows = ds.selectRows("select repeat('a', 100) as s from generate_series(1, 5)");
+        assertEq(5, rows.size());
+        assertEq(100, rows[0].s.size());
+
+        # affectedRows() of INSERT ... RETURNING is preserved when max_response_size is set
+        {
+            ds.exec("create temporary table t10298_aff (id int)");
+            SQLStatement stmt(ds);
+            stmt.prepare("insert into t10298_aff select generate_series(1, 4) returning id");
+            stmt.exec();
+            assertEq(4, stmt.affectedRows());
+            int n = 0;
+            while (stmt.next()) {
+                ++n;
+            }
+            assertEq(4, n);
+        }
+
+        hash<auto> cols = ds.select("select repeat('a', 100) as s from generate_series(1, 5)");
+        assertEq(5, cols.s.size());
+
+        hash<auto> ex = ds.exec("select repeat('a', 100) as s from generate_series(1, 5)");
+        assertEq(5, ex.s.size());
+
+        hash<auto> exr = ds.execRaw("select repeat('a', 100) as s from generate_series(1, 5)");
+        assertEq(5, exr.s.size());
+
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select repeat('a', 100) as s from generate_series(1, 5)");
+            stmt.exec();
+            int n = 0;
+            while (stmt.next()) {
+                assertEq(100, stmt.fetchRow().s.size());
+                ++n;
+            }
+            assertEq(5, n);
+        }
+
+        # 1 byte over (541 bytes = 1 row of 533 bytes + 8 overhead) fails naming max_response_size and limit
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "540", \ds.selectRow(),
+            ("select repeat('b', 533) as s"));
+        # 6 rows (648 bytes > 540) fails across selectRows, select, exec, execRaw, SQLStatement
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "max_response_size.*540", \ds.selectRows(),
+            ("select repeat('a', 100) as s from generate_series(1, 6)"));
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "540", \ds.select(),
+            ("select repeat('a', 100) as s from generate_series(1, 6)"));
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "540", \ds.exec(),
+            ("select repeat('a', 100) as s from generate_series(1, 6)"));
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "540", \ds.execRaw(),
+            ("select repeat('a', 100) as s from generate_series(1, 6)"));
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select repeat('a', 100) as s from generate_series(1, 6)");
+            assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "540", \stmt.exec());
+        }
+    }
+
+    largeResultEarlyStopTest() {
+        Datasource ds = connection(True);
+        # 100,000 rows x 1024 bytes = ~100 MB, with a division-by-zero trap after row 5000:
+        # 8192 byte limit must abort early (raising RESPONSE-SIZE-ERROR, never reaching row 5001's 1/0)
+        ds.setOption("max_response_size", 8192);
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "8192", \ds.selectRows(),
+            ("select g, case when g > 5000 then 1 / (g - 5001) else 1 end as trap, repeat('x', 1024) as pad "
+             "from generate_series(1, 100000) as g"));
+        assertEq(42, ds.selectRow("select 42 as n").n);
+
+        # Limit >= 65536 with large rows (40 KB each) and a trap on row 5: must check per row and raise
+        # RESPONSE-SIZE-ERROR (65536) on row 2, never reaching row 5's division by zero
+        ds.setOption("max_response_size", 65536);
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "65536", \ds.selectRows(),
+            ("select g, case when g = 5 then 1 / (g - 5) else 1 end as trap, repeat('x', 40000) as pad "
+             "from generate_series(1, 10) as g"));
+        assertEq(43, ds.selectRow("select 43 as n").n);
+    }
+
+    nullRowsOverheadTest() {
+        Datasource ds = connection(True);
+        # 500 NULL rows x 8 bytes/cell = 4000 bytes > 1000 byte limit
+        ds.setOption("max_response_size", 1000);
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "1000", \ds.selectRows(),
+            ("select null::text as x from generate_series(1, 500)"));
+        # 100 NULL rows x 8 bytes = 800 bytes <= 1000 succeeds
+        list<hash<auto>> rows = ds.selectRows("select null::text as x from generate_series(1, 100)");
+        assertEq(100, rows.size());
+        assertEq(NULL, rows[0].x);
+    }
+
+    recoveryTest() {
+        # Open transaction: exceeding limit cancels query -> rollback restores connection cleanly
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.exec("create temporary table t10298_rec (n int)");
+        ds.exec("insert into t10298_rec values (1)");
+        ds.setOption("max_response_size", 200);
+        assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "200", \ds.selectRows(),
+            ("select repeat('z', 500) as s from generate_series(1, 100)"));
+        ds.rollback();
+        assertEq(1, ds.selectRow("select 1 as n").n);
+    }
+
+    unknownTypesUnderLimitTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.exec("create type pg_temp.t10298_e as enum ('alpha', 'beta')");
+        ds.setOption("max_response_size", 4096);
+        list<hash<auto>> rows = ds.selectRows(
+            "select 'alpha'::pg_temp.t10298_e as e, int4range(g, g + 1) as rg from generate_series(1, 5) as g");
+        assertEq(5, rows.size());
+        assertEq("alpha", rows[0].e);
+        assertEq("[1,2)", rows[0].rg);
+        assertEq("[5,6)", rows[4].rg);
+    }
+
+    compatTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("max_response_size", 65536);
+
+        ds.exec("create temporary table t10298_compat (id int, seen boolean default false)");
+        ds.exec("insert into t10298_compat (id) select generate_series(1, 5)");
+
+        # 1. next() loop with nested exec()/select() on the same Datasource
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select id from t10298_compat order by id");
+            stmt.exec();
+            int count = 0;
+            while (stmt.next()) {
+                int id = stmt.fetchRow().id;
+                ds.exec("update t10298_compat set seen = true where id = %v", id);
+                ++count;
+            }
+            assertEq(5, count);
+            assertEq(5, ds.selectRow("select count(*) as c from t10298_compat where seen").c);
+        }
+
+        # 2. Nested second SQLStatement inside first SQLStatement's next() loop
+        {
+            SQLStatement stmt1(ds);
+            stmt1.prepare("select generate_series(1, 4) as n");
+            stmt1.exec();
+            list<int> seen = ();
+            while (stmt1.next()) {
+                int n = stmt1.fetchRow().n;
+                seen += n;
+                if (n == 2) {
+                    SQLStatement stmt2(ds);
+                    stmt2.prepare("select 99 as m");
+                    stmt2.exec();
+                    assertTrue(stmt2.next());
+                    assertEq(99, stmt2.fetchRow().m);
+                    assertFalse(stmt2.next());
+                }
+            }
+            assertEq((1, 2, 3, 4), seen);
+        }
+
+        # 3. commit() while a statement is half-read succeeds and commits prior work
+        {
+            ds.exec("create temporary table t10298_commit (n int)");
+            ds.exec("insert into t10298_commit values (10)");
+            SQLStatement stmt(ds);
+            stmt.prepare("select generate_series(1, 4) as n");
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq(1, stmt.fetchRow().n);
+            assertTrue(stmt.next());
+            assertEq(2, stmt.fetchRow().n);
+            ds.commit();
+            assertFalse(stmt.active());
+            assertEq(1, ds.selectRow("select count(*) as c from t10298_commit").c);
+            ds.exec("drop table t10298_commit");
+            ds.commit();
+        }
+
+        # 4. Closing a half-read statement inside an open transaction keeps transaction usable
+        {
+            ds.exec("create temporary table t10298_half (n int)");
+            ds.exec("insert into t10298_half values (1)");
+            {
+                SQLStatement stmt(ds);
+                stmt.prepare("select generate_series(1, 100) as n");
+                stmt.exec();
+                assertTrue(stmt.next());
+                assertEq(1, stmt.fetchRow().n);
+            }
+            ds.exec("insert into t10298_half values (2)");
+            assertEq(2, ds.selectRow("select count(*) as c from t10298_half").c);
+        }
+    }
+}

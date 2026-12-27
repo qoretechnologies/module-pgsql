@@ -5,6 +5,9 @@
     @tableofcontents
 
     @section pgsql313 pgsql Driver Version 3.13
+    - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as
+      chunks arrive from PostgreSQL (raising \c DBI:PGSQL:RESPONSE-SIZE-ERROR and cancelling the rest of the query;
+      see @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/10298">qore issue 10298</a>)
     - columns of PostgreSQL types not decoded natively by the driver (including enumerations, composite types, ranges,
       \c tsvector, \c void, and anonymous \c record values) are now returned in PostgreSQL's text output format, and
       arrays of such types are returned as lists of text values; inside a transaction this adds four server round-trips

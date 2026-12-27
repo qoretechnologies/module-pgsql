@@ -1819,6 +1819,7 @@ QorePgsqlStatement::~QorePgsqlStatement() {
 
 void QorePgsqlStatement::reset() {
     result_committed = false;
+    cmd_tuples = -1;
     if (res) {
         PQclear(res);
         res = 0;
@@ -1874,8 +1875,11 @@ void QorePgsqlStatement::reset() {
 }
 
 int QorePgsqlStatement::rowsAffected() {
-   assert(res);
-   return atoi(PQcmdTuples(res));
+    if (cmd_tuples >= 0) {
+        return cmd_tuples;
+    }
+    assert(res);
+    return atoi(PQcmdTuples(res));
 }
 
 bool QorePgsqlStatement::hasResultData() {
@@ -4534,11 +4538,74 @@ static bool pgsql_interrupt_query(PGconn* pc, bool flushed) {
 }
 #endif
 
+static bool qpg_is_chunk_status(ExecStatusType status) {
+    return false
+#ifdef HAVE_PQSETSINGLEROWMODE
+        || status == PGRES_SINGLE_TUPLE
+#endif
+#ifdef HAVE_PQSETCHUNKEDROWSMODE
+        || status == PGRES_TUPLES_CHUNK
+#endif
+        ;
+}
+
+//! Counts server payload bytes plus 8 bytes per cell (minimum 8 bytes per row) in a PGresult (qore#10298)
+static uint64_t qpg_result_bytes(const PGresult* r) {
+    if (!r) {
+        return 0;
+    }
+    int nrows = PQntuples(r);
+    if (nrows <= 0) {
+        return 0;
+    }
+    int ncols = PQnfields(r);
+    if (ncols <= 0) {
+        return static_cast<uint64_t>(nrows) * 8;
+    }
+    uint64_t total = 0;
+    for (int row = 0; row < nrows; ++row) {
+        for (int col = 0; col < ncols; ++col) {
+            uint64_t cell = PQgetisnull(r, row, col) ? 0 : static_cast<uint64_t>(PQgetlength(r, row, col));
+            total += cell + 8;
+        }
+    }
+    return total;
+}
+
+//! Appends all rows of src into collected (creating collected with PG_COPYRES_ATTRS on the first row)
+static bool qpg_append_result_rows(std::unique_ptr<PGresult, decltype(&PQclear)>& collected, const PGresult* src) {
+    int nr = PQntuples(src);
+    if (nr <= 0) {
+        return true;
+    }
+    if (!collected) {
+        collected.reset(PQcopyResult(src, PG_COPYRES_ATTRS));
+        if (!collected) {
+            return false;
+        }
+    }
+    int ncols = PQnfields(src);
+    int dst_row = PQntuples(collected.get());
+    for (int r = 0; r < nr; ++r) {
+        for (int c = 0; c < ncols; ++c) {
+            int len = PQgetisnull(src, r, c) ? -1 : PQgetlength(src, r, c);
+            char* val = len < 0 ? nullptr : PQgetvalue(src, r, c);
+            if (!PQsetvalue(collected.get(), dst_row, c, val, len)) {
+                return false;
+            }
+        }
+        ++dst_row;
+    }
+    return true;
+}
+
 PGresult* QorePGConnection::execQuery(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
+        bool enforce_size_limit, int* out_cmd_tuples) {
     // libpq reports an unknown transaction state once the connection is lost, so the state is read before the send
     const bool tx_before = wasInTransaction(serverInTransaction());
-    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink, request);
+    PGresult* res = execQueryImpl(sql, nparams, types, values, lengths, formats, result_format, xsink, request,
+        enforce_size_limit, out_cmd_tuples);
     rememberStatus();
     if (tx_before && pc && PQstatus(pc) == CONNECTION_BAD) {
         // the transaction was lost with its session; nothing may run on the session that replaces it until the
@@ -4578,8 +4645,12 @@ private:
 };
 
 PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oid* types, const char* const* values,
-        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request) {
+        const int* lengths, const int* formats, int result_format, ExceptionSink* xsink, Request request,
+        bool enforce_size_limit, int* out_cmd_tuples) {
     command_sent = false;
+    if (out_cmd_tuples) {
+        *out_cmd_tuples = -1;
+    }
     if (!pc) {
         xsink->raiseException("DBI:PGSQL:CONNECTION-ERROR", "the PostgreSQL session closed during cancellation; "
             "close and reopen the datasource before issuing another command");
@@ -4588,6 +4659,7 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
     if (qore_check_cancel(xsink, "executing a PostgreSQL query")) {
         return nullptr;
     }
+    const bool enforce_limit = (enforce_size_limit && opt_max_response_size > 0 && request == Request::Execute);
 #ifndef _QORE_HAS_CANCELLABLE_POLL
     QorePGCancelHelper cancel(pc);
     command_sent = PQstatus(pc) == CONNECTION_OK && PQtransactionStatus(pc) != PQTRANS_ACTIVE;
@@ -4597,8 +4669,17 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
     if (request == Request::Describe) {
         return PQdescribePrepared(pc, "");
     }
-    return nparams < 0 ? PQexec(pc, sql)
+    PGresult* r = nparams < 0 ? PQexec(pc, sql)
         : PQexecParams(pc, sql, nparams, types, values, lengths, formats, result_format);
+    if (enforce_limit && r && PQresultStatus(r) == PGRES_TUPLES_OK
+            && qpg_result_bytes(r) > static_cast<uint64_t>(opt_max_response_size)) {
+        PQclear(r);
+        xsink->raiseException("DBI:PGSQL:RESPONSE-SIZE-ERROR",
+            "PostgreSQL query result size exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(opt_max_response_size));
+        return nullptr;
+    }
+    return r;
 #else
     const int timeout_ms = opt_query_timeout > 0 ? opt_query_timeout : (limit_wait ? QpgWaitLimit::Ms : 0);
     int64 deadline = timeout_ms ? q_clock_getmicros_monotonic() / 1000 + timeout_ms : -1;
@@ -4631,7 +4712,18 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
         return nullptr;
     }
 
+    if (enforce_limit) {
+#ifdef HAVE_PQSETCHUNKEDROWSMODE
+        PQsetChunkedRowsMode(pc, 1);
+#elif defined(HAVE_PQSETSINGLEROWMODE)
+        PQsetSingleRowMode(pc);
+#endif
+    }
+
     std::unique_ptr<PGresult, decltype(&PQclear)> last(nullptr, PQclear);
+    std::unique_ptr<PGresult, decltype(&PQclear)> collected(nullptr, PQclear);
+    uint64_t received_bytes = 0;
+    bool statement_finished = false;
     bool flushed = false;
     for (;;) {
         if (!flushed) {
@@ -4646,8 +4738,77 @@ PGresult* QorePGConnection::execQueryImpl(const char* sql, int nparams, const Oi
             if (!result) {
                 return last.release();
             }
-            last.reset(result);
             auto status = PQresultStatus(result);
+            if (enforce_limit && qpg_is_chunk_status(status)) {
+                received_bytes += qpg_result_bytes(result);
+                if (received_bytes > static_cast<uint64_t>(opt_max_response_size)) {
+                    PQclear(result);
+                    collected.reset();
+                    last.reset();
+                    if (!pgsql_interrupt_query(pc, flushed)) {
+                        PQfinish(pc);
+                        pc = nullptr;
+                    }
+                    xsink->raiseException("DBI:PGSQL:RESPONSE-SIZE-ERROR",
+                        "PostgreSQL query result size exceeded max_response_size limit of %lld bytes",
+                        static_cast<long long>(opt_max_response_size));
+                    return nullptr;
+                }
+                if (statement_finished) {
+                    collected.reset();
+                    statement_finished = false;
+                }
+                if (!qpg_append_result_rows(collected, result)) {
+                    PQclear(result);
+                    collected.reset();
+                    last.reset();
+                    if (!pgsql_interrupt_query(pc, flushed)) {
+                        PQfinish(pc);
+                        pc = nullptr;
+                    }
+                    xsink->raiseException("DBI:PGSQL:MEMORY-ERROR",
+                        "out of memory collecting PostgreSQL query result");
+                    return nullptr;
+                }
+                PQclear(result);
+                continue;
+            }
+            if (enforce_limit && status == PGRES_TUPLES_OK) {
+                received_bytes += qpg_result_bytes(result);
+                if (received_bytes > static_cast<uint64_t>(opt_max_response_size)) {
+                    PQclear(result);
+                    collected.reset();
+                    last.reset();
+                    if (!pgsql_interrupt_query(pc, flushed)) {
+                        PQfinish(pc);
+                        pc = nullptr;
+                    }
+                    xsink->raiseException("DBI:PGSQL:RESPONSE-SIZE-ERROR",
+                        "PostgreSQL query result size exceeded max_response_size limit of %lld bytes",
+                        static_cast<long long>(opt_max_response_size));
+                    return nullptr;
+                }
+                if (statement_finished) {
+                    collected.reset();
+                }
+                statement_finished = true;
+                if (collected) {
+                    if (out_cmd_tuples) {
+                        const char* ct = PQcmdTuples(result);
+                        *out_cmd_tuples = (ct && *ct) ? atoi(ct) : 0;
+                    }
+                    PQclear(result);
+                    last = std::move(collected);
+                    continue;
+                }
+            } else if (status == PGRES_FATAL_ERROR || status == PGRES_COMMAND_OK || status == PGRES_EMPTY_QUERY) {
+                collected.reset();
+                if (out_cmd_tuples) {
+                    *out_cmd_tuples = -1;
+                }
+                statement_finished = true;
+            }
+            last.reset(result);
             if (pgsql_copy_result(status)) {
                 return last.release();
             }
@@ -4853,7 +5014,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
         || (tx_ctrl == QpgTxControl::CommitPrepared && !server_tx);
     bool commits = may_finish || (can_commit && conn->statementCommits());
 
-    res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
+    cmd_tuples = -1;
+    res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink,
+        QorePGConnection::Request::Execute, true, &cmd_tuples);
     // true until the server's answer is known; also for a wait that a timeout or a cancellation has ended, and for an
     // error in the session settings that are checked after the command
     outcome_unknown = commits && conn->commandSent();
@@ -4950,7 +5113,9 @@ int QorePgsqlStatement::execCommand(const char* sql, ExceptionSink* xsink, QpgTx
                 PQclear(res);
                 // the state was unknown at the first attempt if the connection was lost already; the new session is idle
                 commits = can_commit && conn->statementCommits();
-                res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink);
+                cmd_tuples = -1;
+                res = conn->execQuery(sql, nParams, paramTypes, paramValues, paramLengths, paramFormats, 1, xsink,
+                    QorePGConnection::Request::Execute, true, &cmd_tuples);
                 // an error of this attempt says nothing about the first one, which the server can have committed
                 outcome_unknown = outcome_unknown || (commits && conn->commandSent());
                 if (*xsink) {
@@ -5341,6 +5506,10 @@ QorePGConnection::QorePGConnection(Datasource* d, const char* str, bool host_val
             }
             v = opths->getKeyValue(PGSQL_OPT_QUERY_TIMEOUT);
             if (!v.isNothing() && setOption(PGSQL_OPT_QUERY_TIMEOUT, v, xsink)) {
+                return;
+            }
+            v = opths->getKeyValue(PGSQL_OPT_MAX_RESPONSE_SIZE);
+            if (!v.isNothing() && setOption(PGSQL_OPT_MAX_RESPONSE_SIZE, v, xsink)) {
                 return;
             }
             v = opths->getKeyValue(PGSQL_OPT_CONNECT_TIMEOUT);
