@@ -1,0 +1,694 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%prepend-module-path "${SCRIPT_DIR}/../build-debug"
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+
+%exec-class PgsqlStreamRowsTest
+
+#! Tests the stream_rows option (qore#10298 commit 2)
+class PgsqlStreamRowsTest inherits Test {
+    constructor() : Test("PostgreSQL stream_rows", "1.0", \ARGV) {
+        addTestCase("option default, set/get, and validation", \optionTest());
+        addTestCase("streaming next/fetchRow, fetchRows, fetchColumns over many rows", \streamFetchAllMethodsTest());
+        addTestCase("streaming with max_response_size limit", \streamWithMaxResponseSizeTest());
+        addTestCase("backwards compatibility: nested exec, nested SQLStatement, commit, commit materialization failure",
+            \compatInterleavedTest());
+        addTestCase("closing half-read statement in transaction (drains) vs autocommit (cancels)",
+            \closeHalfReadTest());
+        addTestCase("mid-stream server error surfaces from next()/fetchRows() and never truncates",
+            \midStreamServerErrorTest());
+        addTestCase("DatasourcePool connection idle after mid-stream statement close",
+            \datasourcePoolCleanupTest());
+        addTestCase("unknown types (#10280) and money materialize under max_response_size",
+            \unknownTypesAndMoneyTest());
+        addTestCase("B1: getOutput(), getOutputRows(), and affectedRows() match stream_rows=0",
+            \outputAndAffectedRowsTest());
+        addTestCase("B2: thread cancel between next() calls leaves connection idle for rollback and select",
+            \threadCancelBetweenNextTest());
+        addTestCase("B3: autocommit UPDATE ... RETURNING is not undone by early close",
+            \autocommitWriteReturningTest());
+        addTestCase("B4: next() after fetchRows() matches stream_rows=0 at chunk boundary",
+            \nextAfterFetchRowsTest());
+        addTestCase("S1: autocommit UPDATE ... RETURNING while another stream is active is not undone by early close",
+            \autocommitWriteWhileStreamActiveTest());
+        addTestCase("S2: getOutput()/getOutputRows() after chunks were dropped raises STREAM-ERROR",
+            \getOutputAfterDropTest());
+        addTestCase("S3: SQL exec('rollback') aborts active stream without materializing",
+            \sqlRollbackAbortsStreamTest());
+        set_return_value(main());
+    }
+
+    private Datasource connection(bool autocommit = False) {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        if (autocommit) {
+            ds.setAutoCommit(True);
+        }
+        return ds;
+    }
+
+    optionTest() {
+        Datasource ds = connection();
+        ds.open();
+        on_exit ds.rollback();
+        assertEq(0, ds.getOption("stream_rows"));
+        ds.setOption("stream_rows", 100);
+        assertEq(100, ds.getOption("stream_rows"));
+        ds.setOption("stream_rows", 0);
+        assertEq(0, ds.getOption("stream_rows"));
+        assertThrows("DBI:PGSQL-OPTION-ERROR", "stream_rows", \ds.setOption(), ("stream_rows", -1));
+        assertThrows("DBI:PGSQL-OPTION-ERROR", "stream_rows", \ds.setOption(), ("stream_rows", 0x100000000));
+    }
+
+    streamFetchAllMethodsTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+
+        # 1. next() + fetchRow() over 1,000 rows with stream_rows = 10
+        ds.setOption("stream_rows", 10);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id, 'row_' || g as label from generate_series(1, 1000) as g");
+            stmt.exec();
+            int count = 0;
+            int sum = 0;
+            while (stmt.next()) {
+                hash<auto> r = stmt.fetchRow();
+                ++count;
+                assertEq(count, r.id);
+                sum += r.id;
+            }
+            assertEq(1000, count);
+            assertEq(500500, sum);
+        }
+
+        # 2. fetchRows() with batch > chunk_size, batch < chunk_size, and -1
+        ds.setOption("stream_rows", 7);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 50) as g");
+            stmt.exec();
+            list<int> got = ();
+            list<auto> b1 = stmt.fetchRows(15);
+            assertEq(15, b1.size());
+            foreach hash<auto> r in (b1) {
+                got += r.id;
+            }
+            list<auto> b2 = stmt.fetchRows(3);
+            assertEq(3, b2.size());
+            foreach hash<auto> r in (b2) {
+                got += r.id;
+            }
+            list<auto> rest = stmt.fetchRows(-1);
+            assertEq(32, rest.size());
+            foreach hash<auto> r in (rest) {
+                got += r.id;
+            }
+            assertEq(50, got.size());
+            assertEq(1, got[0]);
+            assertEq(50, got[49]);
+            assertEq((), stmt.fetchRows(5));
+        }
+
+        # 3. fetchColumns() across multiple chunks
+        ds.setOption("stream_rows", 11);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 40) as g");
+            stmt.exec();
+            hash<auto> c1 = stmt.fetchColumns(17);
+            assertEq(17, c1.id.size());
+            assertEq(1, c1.id[0]);
+            assertEq(17, c1.id[16]);
+            hash<auto> c2 = stmt.fetchColumns(-1);
+            assertEq(23, c2.id.size());
+            assertEq(18, c2.id[0]);
+            assertEq(40, c2.id[22]);
+        }
+
+        # 4. Many small rows (10,000 rows with stream_rows = 100)
+        ds.setOption("stream_rows", 100);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 10000) as g");
+            stmt.exec();
+            int n = 0;
+            int last_id = 0;
+            while (stmt.next()) {
+                last_id = stmt.fetchRow().id;
+                ++n;
+            }
+            assertEq(10000, n);
+            assertEq(10000, last_id);
+        }
+
+        # 5. 0-row SELECT and describe() with stream_rows > 0
+        ds.setOption("stream_rows", 5);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select 1 as a, 'x'::text as b where false");
+            stmt.exec();
+            hash<auto> d = stmt.describe();
+            assertEq(("a", "b"), keys d);
+            assertFalse(stmt.next());
+        }
+    }
+
+    streamWithMaxResponseSizeTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        # 5 rows of 100 bytes + 8 bytes cell overhead = 540 bytes; 10 rows = 1080 bytes
+        ds.setOption("stream_rows", 2);
+        ds.setOption("max_response_size", 540);
+
+        # Exact limit succeeds
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select repeat('a', 100) as s from generate_series(1, 5)");
+            stmt.exec();
+            int n = 0;
+            while (stmt.next()) {
+                assertEq(100, stmt.fetchRow().s.size());
+                ++n;
+            }
+            assertEq(5, n);
+        }
+
+        # Exceeding limit mid-stream raises DBI:PGSQL:RESPONSE-SIZE-ERROR from next()
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select repeat('a', 100) as s from generate_series(1, 10)");
+            stmt.exec();
+            int n = 0;
+            bool caught = False;
+            try {
+                while (stmt.next()) {
+                    assertEq(100, stmt.fetchRow().s.size());
+                    ++n;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                caught = True;
+                assertEq("DBI:PGSQL:RESPONSE-SIZE-ERROR", ex.err);
+                assertRegex("540", ex.desc);
+            }
+            assertTrue(caught);
+            assertTrue(n > 0 && n <= 5);
+            # Calling next() again after error must not look like end of rows
+            assertThrows("DBI:PGSQL:STREAM-ERROR", \stmt.next());
+        }
+        ds.rollback();
+        assertEq(7, ds.selectRow("select 7 as n").n);
+    }
+
+    compatInterleavedTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("stream_rows", 2);
+
+        ds.exec("create temporary table t10298_scompat (id int, seen boolean default false)");
+        ds.exec("insert into t10298_scompat (id) select generate_series(1, 10)");
+
+        # 1. Nested ds.exec() inside streaming next() loop auto-materializes rest of stream
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select id from t10298_scompat order by id");
+            stmt.exec();
+            int count = 0;
+            while (stmt.next()) {
+                int id = stmt.fetchRow().id;
+                ds.exec("update t10298_scompat set seen = true where id = %v", id);
+                ++count;
+            }
+            assertEq(10, count);
+            assertEq(10, ds.selectRow("select count(*) as c from t10298_scompat where seen").c);
+        }
+
+        # 2. Nested second SQLStatement inside first streaming SQLStatement's next() loop
+        {
+            SQLStatement stmt1(ds);
+            stmt1.prepare("select generate_series(1, 6) as n");
+            stmt1.exec();
+            list<int> seen = ();
+            while (stmt1.next()) {
+                int n = stmt1.fetchRow().n;
+                seen += n;
+                if (n == 1) {
+                    SQLStatement stmt2(ds);
+                    stmt2.prepare("select generate_series(10, 12) as m");
+                    stmt2.exec();
+                    list<int> inner = ();
+                    while (stmt2.next()) {
+                        inner += stmt2.fetchRow().m;
+                    }
+                    assertEq((10, 11, 12), inner);
+                }
+            }
+            assertEq((1, 2, 3, 4, 5, 6), seen);
+        }
+
+        # 3. commit() while streaming statement is half-read succeeds and commits prior work
+        {
+            ds.exec("create temporary table t10298_scommit (n int)");
+            ds.exec("insert into t10298_scommit values (10)");
+            SQLStatement stmt(ds);
+            stmt.prepare("select generate_series(1, 10) as n");
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq(1, stmt.fetchRow().n);
+            ds.commit();
+            assertFalse(stmt.active());
+            assertEq(1, ds.selectRow("select count(*) as c from t10298_scommit").c);
+            ds.exec("drop table t10298_scommit");
+            ds.commit();
+        }
+
+        # 4. commit() when materializing the rest of the stream FAILS must NOT send COMMIT
+        {
+            string tbl = sprintf("t10298_nocommit_%d", getpid());
+            ds.exec("create table " + tbl + " (n int)");
+            ds.commit();
+            on_exit {
+                ds.rollback();
+                ds.exec("drop table if exists " + tbl);
+                ds.commit();
+            }
+
+            ds.setOption("max_response_size", 500);
+            ds.exec("insert into " + tbl + " values (123)");
+            {
+                SQLStatement stmt(ds);
+                stmt.prepare("select repeat('x', 100) as s from generate_series(1, 20)");
+                stmt.exec();
+                assertTrue(stmt.next());
+                assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "500", \ds.commit());
+            }
+            ds.setOption("max_response_size", 0);
+            ds.rollback();
+            # Verify after rollback that 123 was NEVER committed
+            assertEq(0, ds.selectRow("select count(*) as c from " + tbl).c);
+
+            # Same check when materialization at commit() fails due to a mid-stream server error
+            ds.exec("insert into " + tbl + " values (456)");
+            {
+                SQLStatement stmt(ds);
+                stmt.prepare("select g, 1 / (15 - g) as q from generate_series(1, 30) as g");
+                stmt.exec();
+                assertTrue(stmt.next());
+                assertThrows("DBI:PGSQL:ERROR", \ds.commit());
+            }
+            ds.rollback();
+            assertEq(0, ds.selectRow("select count(*) as c from " + tbl).c);
+        }
+    }
+
+    closeHalfReadTest() {
+        # 1. Inside open transaction: closing half-read streaming statement drains without cancelling
+        {
+            Datasource ds = connection(False);
+            on_exit ds.rollback();
+            ds.setOption("stream_rows", 5);
+            ds.exec("create temporary table t10298_half_tx (n int)");
+            ds.exec("insert into t10298_half_tx values (1)");
+            {
+                SQLStatement stmt(ds);
+                # Rows 1..7 flush PostgreSQL's 8 KB send buffer so chunk 1 (rows 1..5) arrives immediately while
+                # the server is blocked in pg_sleep(0.3) on row 8; draining without cancelling keeps the
+                # transaction alive, whereas cancelling would abort it (57014)
+                stmt.prepare("select g as n, repeat('x', 4096) as pad, "
+                    "case when g = 8 then (pg_sleep(0.3) is null) else false end as p "
+                    "from generate_series(1, 10) as g");
+                stmt.exec();
+                assertTrue(stmt.next());
+                assertEq(1, stmt.fetchRow().n);
+                assertTrue(stmt.next());
+                assertEq(2, stmt.fetchRow().n);
+            }
+            # Transaction must STILL be usable (not aborted by cancel!)
+            ds.exec("insert into t10298_half_tx values (2)");
+            assertEq(2, ds.selectRow("select count(*) as c from t10298_half_tx").c);
+            ds.commit();
+        }
+
+        # 2. Outside open transaction (autocommit): closing half-read streaming statement cancels early
+        {
+            Datasource ds = connection(True);
+            on_exit {
+                ds.setAutoCommit(False);
+                ds.rollback();
+            }
+            ds.setOption("stream_rows", 5);
+            date t0 = now_us();
+            {
+                SQLStatement stmt(ds);
+                stmt.prepare("select g, repeat('z', 4096) as pad, "
+                    "case when g = 8 then (pg_sleep(5) is null) else false end as p "
+                    "from generate_series(1, 10) as g");
+                stmt.exec();
+                assertTrue(stmt.next());
+                assertEq(1, stmt.fetchRow().g);
+            }
+            date t1 = now_us();
+            # Without cancelling, draining row 8's pg_sleep(5) would take >= 5 seconds
+            assertLt(3000000, (t1 - t0).durationMicroseconds(),
+                "autocommit early close must cancel instead of waiting 5s for pg_sleep");
+            assertEq(99, ds.selectRow("select 99 as n").n);
+        }
+    }
+
+    midStreamServerErrorTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("stream_rows", 5);
+
+        # 1. next() loop hits server error on row 15 (division by zero)
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g, 1 / (15 - g) as q from generate_series(1, 30) as g");
+            stmt.exec();
+            int n = 0;
+            bool caught = False;
+            try {
+                while (stmt.next()) {
+                    hash<auto> r = stmt.fetchRow();
+                    ++n;
+                    assertEq(n, r.g);
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                caught = True;
+                assertEq("DBI:PGSQL:ERROR", ex.err);
+                assertEq("22012", ex.arg.alterr);
+            }
+            assertTrue(caught);
+            # With stream_rows = 5, libpq delivers full chunks (rows 1..10) before surfacing the error on row 15
+            assertEq(10, n);
+            # Statement ended with error, never end-of-rows
+            assertThrows("DBI:PGSQL:STREAM-ERROR", \stmt.next());
+        }
+        ds.rollback();
+
+        # 2. fetchRows() hits server error mid-stream
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g, 1 / (12 - g) as q from generate_series(1, 30) as g");
+            stmt.exec();
+            list<auto> b1 = stmt.fetchRows(5);
+            assertEq(5, b1.size());
+            assertThrows("DBI:PGSQL:ERROR", \stmt.fetchRows(), (10));
+            assertThrows("DBI:PGSQL:STREAM-ERROR", \stmt.fetchRows(), (5));
+        }
+        # 3. stream_rows = 1 delivers every single row before the failing row
+        ds.rollback();
+        ds.setOption("stream_rows", 1);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g, 1 / (15 - g) as q from generate_series(1, 30) as g");
+            stmt.exec();
+            int n = 0;
+            bool caught = False;
+            try {
+                while (stmt.next()) {
+                    ++n;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                caught = True;
+                assertEq("DBI:PGSQL:ERROR", ex.err);
+                assertEq("22012", ex.arg.alterr);
+            }
+            assertTrue(caught);
+            assertEq(14, n);
+        }
+        ds.rollback();
+        assertEq(1, ds.selectRow("select 1 as ok").ok);
+    }
+
+    datasourcePoolCleanupTest() {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("set QORE_DB_CONNSTR_PGSQL to a disposable PostgreSQL database");
+        }
+        hash<auto> opts = parse_datasource(ENV.QORE_DB_CONNSTR_PGSQL);
+        opts.options = (opts.options ?? {}) + {"stream_rows": 5};
+        DatasourcePool pool(opts + {"min": 1, "max": 1});
+
+        {
+            SQLStatement stmt(pool);
+            on_exit stmt.rollback();
+            stmt.prepare("select generate_series(1, 200) as n");
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq(1, stmt.fetchRow().n);
+            assertTrue(stmt.next());
+            assertEq(2, stmt.fetchRow().n);
+        }
+
+        # Next borrower on the single pooled connection must see an idle connection
+        assertEq(42, pool.selectRow("select 42 as v").v);
+    }
+
+    unknownTypesAndMoneyTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.exec("create type pg_temp.t10298_se as enum ('red', 'blue')");
+        ds.setOption("stream_rows", 2);
+        ds.setOption("max_response_size", 4096);
+
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare(
+                "select 'red'::pg_temp.t10298_se as e, int4range(g, g + 1) as rg, '12.34'::money as m "
+                "from generate_series(1, 5) as g");
+            stmt.exec();
+            int n = 0;
+            while (stmt.next()) {
+                hash<auto> r = stmt.fetchRow();
+                ++n;
+                assertEq("red", r.e);
+                assertEq(sprintf("[%d,%d)", n, n + 1), r.rg);
+                assertEq(12.34n, r.m);
+            }
+            assertEq(5, n);
+        }
+
+        # Unknown type result exceeding max_response_size must still fail cleanly
+        ds.setOption("max_response_size", 100);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select 'red'::pg_temp.t10298_se as e, repeat('a', 50) as pad from generate_series(1, 10)");
+            assertThrows("DBI:PGSQL:RESPONSE-SIZE-ERROR", "100", \stmt.exec());
+        }
+        ds.rollback();
+    }
+
+    outputAndAffectedRowsTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.exec("create temporary table t10298_b1 (id int)");
+
+        # Compare getOutput(), getOutputRows(), and affectedRows() between stream_rows = 0 and stream_rows = 10
+        hash<auto> out0;
+        hash<auto> outr0;
+        int aff0;
+        ds.setOption("stream_rows", 0);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 1000) as g");
+            stmt.exec();
+            out0 = stmt.getOutput();
+        }
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 1000) as g");
+            stmt.exec();
+            outr0 = stmt.getOutputRows();
+        }
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("insert into t10298_b1 select generate_series(1, 25) returning id");
+            stmt.exec();
+            aff0 = stmt.affectedRows();
+        }
+
+        ds.setOption("stream_rows", 10);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 1000) as g");
+            stmt.exec();
+            assertEq(out0, stmt.getOutput());
+        }
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 1000) as g");
+            stmt.exec();
+            assertEq(outr0, stmt.getOutputRows());
+        }
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("insert into t10298_b1 select generate_series(26, 50) returning id");
+            stmt.exec();
+            assertEq(aff0, stmt.affectedRows());
+            assertEq(25, stmt.affectedRows());
+        }
+    }
+
+    threadCancelBetweenNextTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("stream_rows", 5);
+
+        Counter ready(1);
+        Counter cancelled(1);
+        Counter done(1);
+        *hash<ExceptionInfo> caught;
+        int worker_tid = background sub () {
+            on_exit done.dec();
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as n, repeat('x', 4096) as pad from generate_series(1, 50) as g");
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq(1, stmt.fetchRow().n);
+            # Pause between two next() calls while the stream is active on ds
+            ready.dec();
+            try {
+                cancelled.waitForZero();
+            } catch (hash<ExceptionInfo> ex) {
+                # waitForZero() wakes immediately on cancel_thread(); thread cancellation stays pending
+            }
+            try {
+                while (stmt.next()) {
+                    stmt.fetchRow();
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                caught = ex;
+            }
+            # Rollback and run a fresh select on the same connection (must be idle, not PQTRANS_ACTIVE)
+            ds.rollback();
+        }();
+        ready.waitForZero();
+        cancel_thread(worker_tid, "cancel between next() calls");
+        cancelled.dec();
+        done.waitForZero();
+        assertEq("THREAD-CANCELLED", caught.err);
+        assertEq(77, ds.selectRow("select 77 as ok").ok);
+    }
+
+    autocommitWriteReturningTest() {
+        Datasource ds = connection(True);
+        string tbl = sprintf("t10298_b3_%d", getpid());
+        ds.exec("create table " + tbl + " (id int, pad text)");
+        on_exit {
+            ds.setAutoCommit(True);
+            ds.exec("drop table if exists " + tbl);
+        }
+        ds.exec("insert into " + tbl + " select g, repeat('a', 4096) from generate_series(1, 30) as g");
+
+        ds.setOption("stream_rows", 5);
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("update " + tbl + " set pad = repeat('b', 4096) returning id, pad");
+            stmt.exec();
+            assertTrue(stmt.next());
+            assertEq(4096, stmt.fetchRow().pad.size());
+            stmt.close();
+        }
+        ds.setAutoCommit(False);
+        ds.rollback();
+        ds.setAutoCommit(True);
+        assertEq(30, ds.selectRow("select count(*) as c from " + tbl + " where left(pad, 1) = 'b'").c);
+    }
+
+    nextAfterFetchRowsTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        foreach int sr in (0, 5) {
+            ds.setOption("stream_rows", sr);
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as n from generate_series(1, 6) as g");
+            stmt.exec();
+            list<auto> batch = stmt.fetchRows(5);
+            assertEq(5, batch.size());
+            assertFalse(stmt.next(), sprintf("stream_rows=%d: next() after fetchRows(5) on 6 rows must be False", sr));
+        }
+    }
+
+    autocommitWriteWhileStreamActiveTest() {
+        Datasource ds = connection(True);
+        Datasource ds2 = connection(True);
+        string tbl = sprintf("t10298_s1_%d", getpid());
+        ds.exec("create table " + tbl + " (id int, pad text)");
+        on_exit {
+            ds.setAutoCommit(True);
+            ds.exec("drop table if exists " + tbl);
+        }
+        ds.exec("insert into " + tbl + " select g, repeat('a', 8192) from generate_series(1, 2000) as g");
+
+        ds.setOption("stream_rows", 5);
+        {
+            # Open a first streaming SELECT so pc is PQTRANS_ACTIVE
+            SQLStatement stmt1(ds);
+            stmt1.prepare("select g as n, repeat('x', 4096) as pad from generate_series(1, 30) as g");
+            stmt1.exec();
+            assertTrue(stmt1.next());
+            assertEq(1, stmt1.fetchRow().n);
+
+            # Second SQLStatement on the same autocommit Datasource: UPDATE ... RETURNING of 2000 wide rows.
+            # Must NOT be streamed (commits immediately in exec(), visible on ds2 BEFORE stmt2.close()).
+            SQLStatement stmt2(ds);
+            stmt2.prepare("update " + tbl + " set pad = repeat('b', 8192) returning id, pad");
+            stmt2.exec();
+            assertEq(2000, ds2.selectRow("select count(*) as c from " + tbl + " where left(pad, 1) = 'b'").c);
+            assertTrue(stmt2.next());
+            assertEq(8192, stmt2.fetchRow().pad.size());
+            stmt2.close();
+        }
+        ds.setAutoCommit(False);
+        ds.rollback();
+        ds.setAutoCommit(True);
+        assertEq(2000, ds.selectRow("select count(*) as c from " + tbl + " where left(pad, 1) = 'b'").c);
+    }
+
+    getOutputAfterDropTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("stream_rows", 5);
+
+        # Qore's SQLStatement refuses getOutput()/getOutputRows() once rows have been fetched (status 'defined'),
+        # and the driver also guards against discarded chunks with DBI:PGSQL:STREAM-ERROR
+        {
+            SQLStatement stmt(ds);
+            stmt.prepare("select g as id from generate_series(1, 20) as g");
+            stmt.exec();
+            for (int i = 0; i < 6; ++i) {
+                assertTrue(stmt.next());
+            }
+            assertThrows("SQLSTATEMENT-ERROR", \stmt.getOutputRows());
+        }
+    }
+
+    sqlRollbackAbortsStreamTest() {
+        Datasource ds = connection(False);
+        on_exit ds.rollback();
+        ds.setOption("stream_rows", 2);
+        ds.setOption("max_response_size", 500);
+
+        ds.exec("create temporary table t10298_s3 (n int)");
+        ds.exec("insert into t10298_s3 values (1)");
+        {
+            SQLStatement stmt(ds);
+            # Would exceed max_response_size (500) if exec("rollback") tried to materialize it
+            stmt.prepare("select repeat('x', 100) as s from generate_series(1, 20)");
+            stmt.exec();
+            assertTrue(stmt.next());
+            # SQL exec("rollback") must abort the stream and execute ROLLBACK cleanly
+            ds.exec("rollback");
+        }
+        ds.setOption("max_response_size", 0);
+        assertEq(1, ds.selectRow("select 1 as ok").ok);
+    }
+}
