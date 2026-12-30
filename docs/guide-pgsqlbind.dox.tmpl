@@ -11,7 +11,7 @@
     @code{.py}
 # the %d will be substituted with the value of id directly in the query text
 # or with a "null" in case id has no value (or is NULL)
-*hash<auto> results = db.select("select * from table where id = %d", id);
+*hash<auto> results = db.select("select * from orders where id = %d", id);
     @endcode
 
     Due to the fact that Qore date/time values support time zone information, when PostgreSQL data including a time zone component is converted to a Qore data type, the time zone information is also maintained. Also, Qore date/time values support a microsecond resolution, matching PostgreSQL's microsecond support, so this information is also maintained.

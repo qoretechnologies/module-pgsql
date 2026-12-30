@@ -17,7 +17,7 @@ $$ language plpgsql;
 
    Example Qore code to call this function:
    @code{.py}
-hash<auto> result = db.exec("select int_test(%v)", 11);
+hash<auto> result = db.selectRow("select int_test(%v)", 11);
 printf("%N\n", result);
    @endcode
 
