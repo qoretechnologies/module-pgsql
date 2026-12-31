@@ -2612,6 +2612,35 @@ static const char* get_pg_date_format(Oid base_oid) {
     }
 }
 
+//! raises DBI:PGSQL:BIND-ERROR and returns -1 if a value of \a size bytes is too large to send
+/** libpq keeps the length of a value in an int, also for a text value, whose length it takes itself; the server takes
+    no value larger than QPG_MAX_FIELD_SIZE
+*/
+static int qpg_check_value_size(size_t size, ExceptionSink* xsink) {
+    if (size > QPG_MAX_FIELD_SIZE) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a value of %zu bytes is too large to bind: PostgreSQL takes at "
+            "most %zu bytes for a value", size, QPG_MAX_FIELD_SIZE);
+        return -1;
+    }
+    return 0;
+}
+
+//! raises DBI:PGSQL:BIND-ERROR and returns -1 if a text value of \a size bytes cannot be sent
+/** a value in the text format ends at its first zero byte, and PostgreSQL cannot store a zero byte in a text value
+*/
+static int qpg_check_text_value(const char* str, size_t size, ExceptionSink* xsink) {
+    if (qpg_check_value_size(size, xsink)) {
+        return -1;
+    }
+    const char* zero = static_cast<const char*>(memchr(str, '\0', size));
+    if (zero) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a text value of %zu bytes has a zero byte at offset %zu: "
+            "PostgreSQL cannot store a zero byte in a text value", size, static_cast<size_t>(zero - str));
+        return -1;
+    }
+    return 0;
+}
+
 //! Returns the text of a scalar value bound with an explicit PostgreSQL type, in the connection's encoding
 /** A date/time value is formatted for the type like an element of a typed array (see get_pg_date_format()), as the
     server does not accept the default string conversion of a date/time value; a \c DATE therefore receives the
@@ -2626,19 +2655,6 @@ static const char* get_pg_date_format(Oid base_oid) {
     @return the text in a buffer allocated with malloc(), or nullptr when the conversion failed and an exception is
     present in \a xsink
 */
-//! raises DBI:PGSQL:BIND-ERROR and returns -1 if a value of \a size bytes is too large to send
-/** libpq keeps the length of a value in an int, also for a text value, whose length it takes itself; the server takes
-    no value larger than QPG_MAX_FIELD_SIZE
-*/
-static int qpg_check_value_size(size_t size, ExceptionSink* xsink) {
-    if (size > QPG_MAX_FIELD_SIZE) {
-        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a value of %zu bytes is too large to bind: PostgreSQL takes at "
-            "most %zu bytes for a value", size, QPG_MAX_FIELD_SIZE);
-        return -1;
-    }
-    return 0;
-}
-
 static char* qpg_typed_scalar_text(QoreValue val, Oid type, const QoreEncoding* enc, int& len,
         ExceptionSink* xsink) {
     if (val.getType() == NT_DATE) {
@@ -2654,25 +2670,13 @@ static char* qpg_typed_scalar_text(QoreValue val, Oid type, const QoreEncoding* 
     if (!tmp) {
         return nullptr;
     }
-    if (qpg_check_value_size(tmp->strlen(), xsink)) {
+    if (qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
         return nullptr;
     }
     len = static_cast<int>(tmp->strlen());
     return qpg_copy_string_buffer(*tmp);
 }
 
-//! Builds a PostgreSQL text-format array literal from a Qore list
-/** Converts a Qore list to the PostgreSQL text array literal format: {val1,val2,...}
-    NULL/NOTHING values become unquoted NULL; all other values are quoted with
-    backslash and double-quote escaping.
-
-    @param l the list of values to convert
-    @param base_oid the base type OID for date/time formatting
-    @param enc the character encoding for string conversion
-    @param conn the connection context for resolving extension types
-    @param xsink exception sink for error reporting
-    @return a new QoreString containing the text array literal, or nullptr on error
-*/
 namespace {
 //! the context of a text-format array literal
 struct qpg_text_array {
@@ -2778,7 +2782,7 @@ static int qpg_text_array_value(const qpg_text_array& ta, QoreString& result, Qo
     } else {
         QoreStringValueHelper str(elem);
         TempEncodingHelper tmp(*str, ta.enc, xsink);
-        if (!tmp) {
+        if (!tmp || qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
             return -1;
         }
         qpg_text_array_escape(result, tmp->c_str());
@@ -2810,6 +2814,18 @@ static int qpg_text_array_list(const qpg_text_array& ta, QoreString& result, con
     return 0;
 }
 
+//! Builds a PostgreSQL text-format array literal from a Qore list
+/** Converts a Qore list to the PostgreSQL text array literal format: {val1,val2,...}
+    NULL/NOTHING values become unquoted NULL; all other values are quoted with
+    backslash and double-quote escaping.
+
+    @param l the list of values to convert
+    @param base_oid the base type OID for date/time formatting
+    @param enc the character encoding for string conversion
+    @param conn the connection context for resolving extension types
+    @param xsink exception sink for error reporting
+    @return a new QoreString containing the text array literal, or nullptr on error
+*/
 static QoreString* build_text_array_literal(const QoreListNode* l, Oid base_oid, const QoreEncoding* enc,
         QorePGConnection* conn, ExceptionSink* xsink) {
     qpg_text_array ta;
@@ -2923,7 +2939,7 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
         TempEncodingHelper tmp(*str, enc, xsink);
         if (!tmp)
             return -1;
-        if (qpg_check_value_size(tmp->strlen(), xsink)) {
+        if (qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
             return -1;
         }
 
@@ -3021,17 +3037,23 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
             }
             return 0;
         }
-        // validate array size consistency
-        int lsize = (int)l->size();
+        std::unique_ptr<QorePGBindArray> ba(new QorePGBindArray(conn));
+        if (ba->create_data(l, 0, enc, xsink)) {
+            return -1;
+        }
+        // validate array size consistency; a list whose lists are all empty is bound as NULL and counts as an empty
+        // list does
+        int lsize = ba->isEmpty() ? 0 : (int)l->size();
         if (array_size == -1) {
             array_size = lsize;
         } else if (array_size != lsize) {
-            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
-                "expected %d elements, but got %d", array_size, lsize);
-            return -1;
-        }
-        std::unique_ptr<QorePGBindArray> ba(new QorePGBindArray(conn));
-        if (ba->create_data(l, 0, enc, xsink)) {
+            if (!lsize) {
+                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                    "expected %d elements, but got an empty list", array_size);
+            } else {
+                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                    "expected %d elements, but got %d", array_size, lsize);
+            }
             return -1;
         }
         if (ba->isEmpty()) {
@@ -3172,7 +3194,7 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                     // build text array literal: {val1,val2,...}
                     std::unique_ptr<QoreString> array_str(build_text_array_literal(l, base_oid, enc,
                         conn, xsink));
-                    if (*xsink || qpg_check_value_size(array_str->strlen(), xsink)) {
+                    if (*xsink || qpg_check_text_value(array_str->c_str(), array_str->strlen(), xsink)) {
                         ++nParams;
                         return -1;
                     }
@@ -3197,7 +3219,7 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                     // vector/halfvec type: convert list to "[1.5,2.3,...]" text format
                     paramTypes[nParams] = base_oid;
                     std::unique_ptr<QoreString> vec_str(qpg_vector_to_text(val.get<const QoreListNode>()));
-                    if (qpg_check_value_size(vec_str->strlen(), xsink)) {
+                    if (qpg_check_text_value(vec_str->c_str(), vec_str->strlen(), xsink)) {
                         paramValues[nParams] = 0;
                         ++nParams;
                         return -1;
@@ -3545,6 +3567,12 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
         TempEncodingHelper tmp(*str, enc, xsink);
         if (!tmp)
             return -1;
+        // the length is checked with the size of the array in check_size()
+        if (memchr(tmp->c_str(), '\0', tmp->strlen())) {
+            xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a text value of %zu bytes in an array has a zero byte: "
+                "PostgreSQL cannot store a zero byte in a text value", tmp->strlen());
+            return -1;
+        }
 
         size_t len = tmp->strlen();
         if (check_size(len, xsink)) {
@@ -7921,7 +7949,8 @@ int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink
     return 0;
 }
 
-int QorePgsqlPreparedStatement::bindValues(QorePgsqlPreparedStatement& target, QoreString& text, ExceptionSink* xsink) const {
+int QorePgsqlPreparedStatement::bindValues(QorePgsqlPreparedStatement& target, QoreString& text,
+        ExceptionSink* xsink) const {
     // the arguments of prepare() give the values of the %d and %s markers, which are written into the text, and those
     // of the placeholders unless bind() gave them
     if (!bargs) {
@@ -7935,8 +7964,8 @@ int QorePgsqlPreparedStatement::bindValues(QorePgsqlPreparedStatement& target, Q
     // otherwise lose them without a word (their values are given with prepare())
     if (target.text_markers && bargs->size() > static_cast<size_t>(target.nParams)) {
         xsink->raiseException("DBI:PGSQL:BIND-ERROR", "%d value%s bound for %d placeholder%s; the values of %%d and "
-            "%%s markers are given with prepare()", static_cast<int>(bargs->size()), bargs->size() == 1 ? " was" : "s were",
-            target.nParams, target.nParams == 1 ? "" : "s");
+            "%%s markers are given with prepare()", static_cast<int>(bargs->size()),
+            bargs->size() == 1 ? " was" : "s were", target.nParams, target.nParams == 1 ? "" : "s");
         return -1;
     }
     return 0;

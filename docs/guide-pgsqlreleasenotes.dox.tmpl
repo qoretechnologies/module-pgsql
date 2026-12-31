@@ -15,6 +15,8 @@
       weak or opaque reference is bound as its target; a list whose lists are all empty is bound as an empty list is:
       as \c NULL, and with \c pgsql_bind_array() as an empty array
     - an array whose first elements are \c NULL is bound with the type of its other elements
+    - a text value with a zero byte in it raises a \c DBI:PGSQL:BIND-ERROR exception, as PostgreSQL cannot store a
+      zero byte in a text value
     - a list of lists given with an array type in \c "^pgtype^" is bound as an array of all of its dimensions, with the
       same rules as other arrays
     - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,

@@ -29,6 +29,7 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         addTestCase("more values than placeholders", \surplusValuesTest());
         addTestCase("binary values bound again", \binaryRebindTest());
         addTestCase("escaped characters", \escapeTest());
+        addTestCase("text values with a zero byte", \zeroByteTest());
         set_return_value(main());
     }
 
@@ -240,5 +241,28 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         # the same with Datasource::selectRow()
         assertEq({"a": "äöü", "m": 3, "v": 5}, ds.selectRow("select 'äöü' as a, 7 \\% 4 as m, %v::int as v", 5));
         assertEq({"m": 2, "v": 7}, ds.selectRow("select 5 \\%'3'::int as m, %v::int as v", 7));
+    }
+
+    zeroByteTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        string zs = binary_to_string(<61626300646566>);
+        assertEq(7, zs.size());
+        assertThrows("DBI:PGSQL:BIND-ERROR", "a text value of 7 bytes has a zero byte at offset 3",
+            \ds.selectRow(), ("select %v::text as v", zs));
+        assertThrows("DBI:PGSQL:BIND-ERROR", "zero byte at offset 3", \ds.selectRow(),
+            ("select %v as v", {"^pgtype^": "text", "^value^": zs}));
+        assertThrows("DBI:PGSQL:BIND-ERROR", "zero byte", \ds.selectRow(),
+            ("select %v as v", {"^pgtype^": "text[]", "^value^": ("a", zs)}));
+        assertThrows("DBI:PGSQL:BIND-ERROR", "zero byte", \ds.selectRow(), ("select %v as v", ("a", zs)));
+        # a statement goes on with a value that can be bound
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v::text as v");
+        stmt.bind(zs);
+        assertThrows("DBI:PGSQL:BIND-ERROR", "zero byte", \stmt.exec());
+        stmt.bind("abc");
+        stmt.exec();
+        assertEq(({"v": "abc"},), stmt.fetchRows());
     }
 }

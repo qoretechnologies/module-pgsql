@@ -144,6 +144,11 @@ class PgsqlArrayBindTest inherits QUnit::Test {
                 assertEq(({"v": expected, "p": v[0] ? v : ()},), stmt.fetchRows(), sprintf("%y", v));
             }
         }
+        # a list whose lists are all empty counts as an empty list beside other lists
+        assertEq({"a": True, "b": True}, ds.selectRow("select %v::int[] is null as a, %v::int[] is null as b",
+            ((), ()), ()));
+        assertThrows("DBI:PGSQL:ARRAY-BIND-ERROR", "expected 2 elements, but got an empty list", \ds.selectRow(),
+            ("select %v::int[] as a, %v::int[] as b", (1, 2), ((), ())));
         # lists of different sizes are refused, also when one is empty
         assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 0 and 1 elements",
             \ds.selectRow(), ("select %v as v", ((), (1,))));
