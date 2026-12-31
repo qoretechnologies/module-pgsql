@@ -3298,7 +3298,19 @@ int QorePGBindArray::new_dimension(const QoreListNode* l, int current, Exception
 int QorePGBindArray::create_data(const QoreListNode* l, int current, const QoreEncoding* enc, ExceptionSink *xsink) {
     if (new_dimension(l, current, xsink))
         return -1;
-    return process_list(l, current, enc, xsink);
+    if (process_list(l, current, enc, xsink))
+        return -1;
+    if (!oid) {
+        // all-NULL array: default to TEXT type so the array can still be bound
+        oid = TEXTOID;
+        arrayoid = QPGT_TEXTARRAYOID;
+    }
+    // the header is written with the first element, before the type is known when the array starts with NULL
+    // elements: the type of the array is written now that all of its elements are known
+    if (hdr) {
+        hdr->oid = htonl(oid);
+    }
+    return 0;
 }
 
 void QorePGBindArray::check_size(int len) {
@@ -3493,15 +3505,6 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
 
             if (bind(n, enc, xsink))
                 return -1;
-        }
-    }
-    if (!oid) {
-        // all-NULL array: default to TEXT type so the array can still be bound
-        oid = TEXTOID;
-        arrayoid = QPGT_TEXTARRAYOID;
-        // update the header OID since it was written as 0 during initial allocation
-        if (hdr) {
-            hdr->oid = htonl(oid);
         }
     }
     return 0;

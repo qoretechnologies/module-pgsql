@@ -6,6 +6,7 @@
 # Tests the binding of list values as PostgreSQL arrays:
 # - multi-dimensional arrays are bound with each of their dimensions; an array that is not rectangular (lists of
 #   different sizes, or lists and values in one dimension) is refused
+# - an array whose first elements are NULL has the type of its other elements
 # - an element of a typed array that is a weak or opaque reference is bound as its target
 # Runs against the PostgreSQL database given in QORE_DB_CONNSTR_PGSQL.
 
@@ -20,6 +21,7 @@ class PgsqlArrayBindTest inherits QUnit::Test {
     constructor() : QUnit::Test("PostgreSQL array binding", "1.0", \ARGV) {
         addTestCase("multi-dimensional arrays", \multiDimTest());
         addTestCase("arrays that are not rectangular", \notRectangularTest());
+        addTestCase("arrays whose first elements are NULL", \nullFirstTest());
         addTestCase("references in typed arrays", \referenceTest());
         set_return_value(main());
     }
@@ -69,6 +71,31 @@ class PgsqlArrayBindTest inherits QUnit::Test {
             \ds.selectRow(), ("select %v as v", ((1, 2), NULL)));
         # the connection goes on
         assertEq(1, ds.selectRow("select 1 as v").v);
+    }
+
+    nullFirstTest() {
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        on_exit ds.rollback();
+        hash<auto> row = roundTrip(ds, (NULL, 1));
+        assertEq("{NULL,1}", row.t);
+        assertEq("bigint[]", row.ty);
+        assertEq((NULL, 1), row.v);
+        row = roundTrip(ds, (NULL, NULL, "a"));
+        assertEq("{NULL,NULL,a}", row.t);
+        assertEq("text[]", row.ty);
+        row = roundTrip(ds, (1, NULL));
+        assertEq("{1,NULL}", row.t);
+        assertEq("bigint[]", row.ty);
+        row = roundTrip(ds, ((NULL, NULL), (1, 2)));
+        assertEq("{{NULL,NULL},{1,2}}", row.t);
+        assertEq("bigint[]", row.ty);
+        row = roundTrip(ds, ((NULL, 2.5), (1.5, NULL)));
+        assertEq("{{NULL,2.5},{1.5,NULL}}", row.t);
+        assertEq("double precision[]", row.ty);
+        # an array with nothing but NULLs is a text array
+        row = roundTrip(ds, (NULL, NULL));
+        assertEq("{NULL,NULL}", row.t);
+        assertEq("text[]", row.ty);
     }
 
     referenceTest() {

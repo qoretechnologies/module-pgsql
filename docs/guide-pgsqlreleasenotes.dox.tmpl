@@ -12,6 +12,7 @@
     - a list of lists is bound as a multi-dimensional array with all of its dimensions, and one whose lists at a level
       differ in size or mix lists and values raises \c DBI:PGSQL:ARRAY-ERROR; an element of a typed array that is a
       weak or opaque reference is bound as its target
+    - an array whose first elements are \c NULL is bound with the type of its other elements
     - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as
       chunks arrive from PostgreSQL (raising \c DBI:PGSQL:RESPONSE-SIZE-ERROR and cancelling the rest of the query;
       see @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/10298">qore issue 10298</a>)
