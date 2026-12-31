@@ -1,0 +1,88 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+# Tests the binding of list values as PostgreSQL arrays:
+# - multi-dimensional arrays are bound with each of their dimensions; an array that is not rectangular (lists of
+#   different sizes, or lists and values in one dimension) is refused
+# - an element of a typed array that is a weak or opaque reference is bound as its target
+# Runs against the PostgreSQL database given in QORE_DB_CONNSTR_PGSQL.
+
+%allow-opaque-references
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires pgsql
+%requires QUnit
+
+%exec-class PgsqlArrayBindTest
+
+class PgsqlArrayBindTest inherits QUnit::Test {
+    constructor() : QUnit::Test("PostgreSQL array binding", "1.0", \ARGV) {
+        addTestCase("multi-dimensional arrays", \multiDimTest());
+        addTestCase("arrays that are not rectangular", \notRectangularTest());
+        addTestCase("references in typed arrays", \referenceTest());
+        set_return_value(main());
+    }
+
+    setUp() {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("QORE_DB_CONNSTR_PGSQL is not set");
+        }
+    }
+
+    #! returns the value of the array as the server got it, as text, and its element type
+    private hash<auto> roundTrip(Datasource ds, auto v) {
+        return ds.selectRow("select %v as v, %v::text as t, pg_typeof(%v)::text as ty", v, v, v);
+    }
+
+    multiDimTest() {
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        on_exit ds.rollback();
+        list<auto> two = ((1, 2), (3, 4));
+        hash<auto> row = roundTrip(ds, two);
+        assertEq("{{1,2},{3,4}}", row.t);
+        assertEq("bigint[]", row.ty);
+        assertEq(two, row.v);
+        # three dimensions: each dimension is counted once
+        list<auto> three = (((1, 2), (3, 4)), ((5, 6), (7, 8)));
+        row = roundTrip(ds, three);
+        assertEq("{{{1,2},{3,4}},{{5,6},{7,8}}}", row.t);
+        assertEq(three, row.v);
+        assertEq(3, ds.selectRow("select array_ndims(%v) as n", three).n);
+        row = roundTrip(ds, (("a", "b"), ("c", "d")));
+        assertEq("{{a,b},{c,d}}", row.t);
+        assertEq("text[]", row.ty);
+    }
+
+    notRectangularTest() {
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        on_exit ds.rollback();
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 2 and 1 elements",
+            \ds.selectRow(), ("select %v as v", ((1, 2), (3,))));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 3 has lists of 2 and 3 elements",
+            \ds.selectRow(), ("select %v as v", (((1, 2), (3, 4)), ((5, 6), (7, 8, 9)))));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 1 has a list and a value",
+            \ds.selectRow(), ("select %v as v", ((1, 2), 3)));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 1 has a value and a list",
+            \ds.selectRow(), ("select %v as v", (1, (2, 3))));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 1 has a list and a value",
+            \ds.selectRow(), ("select %v as v", ((1, 2), NULL)));
+        # the connection goes on
+        assertEq(1, ds.selectRow("select 1 as v").v);
+    }
+
+    referenceTest() {
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        on_exit ds.rollback();
+        string s = "x\"y";
+        date d = 2026-12-31T12:30:15Z;
+        list<auto> texts = ("a", NULL);
+        texts[1] @= s;
+        hash<auto> row = ds.selectRow("select %v::text as t", {"^pgtype^": "text[]", "^value^": texts});
+        assertEq("{a,\"x\\\"y\"}", row.t);
+        list<auto> dates = ();
+        dates[0] @= d;
+        row = ds.selectRow("select (%v)[1] as v", {"^pgtype^": "timestamptz[]", "^value^": dates});
+        assertEq(d, row.v);
+    }
+}

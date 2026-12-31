@@ -2671,7 +2671,8 @@ static QoreString* build_text_array_literal(const QoreListNode* l, Oid base_oid,
         if (!li.first()) {
             result->concat(',');
         }
-        QoreValue elem = li.getValue();
+        // an element may be stored as a weak or opaque reference, as in QorePgsqlStatement::add()
+        QoreValue elem = li.getValue().resolveIndirect();
         if (elem.isNullOrNothing()) {
             result->concat("NULL");
         } else {
@@ -3460,12 +3461,29 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
         // reference, and the iterator yields what the list holds
         QoreValue n = li.getValue().resolveIndirect();
         ntype = n.getType();
-        if (type == NT_LIST) {
-            const QoreListNode* l = n.get<const QoreListNode>();
-            if (li.first())
-                if (new_dimension(l, current + 1, xsink))
-                    return -1;
-            if (process_list(l, current + 1, enc, xsink))
+        // a PostgreSQL array is rectangular: every element of a dimension is a list of the size of the next
+        // dimension, or none is
+        bool sub = ntype == NT_LIST;
+        if (!level_kind[current]) {
+            level_kind[current] = sub ? LK_LIST : LK_VALUE;
+            if (sub && new_dimension(n.get<const QoreListNode>(), current + 1, xsink)) {
+                return -1;
+            }
+        } else if ((level_kind[current] == LK_LIST) != sub) {
+            xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the same "
+                "size at each level: dimension %d has %s and %s", current + 1, sub ? "a value" : "a list",
+                sub ? "a list" : "a value");
+            return -1;
+        }
+        if (sub) {
+            const QoreListNode* sl = n.get<const QoreListNode>();
+            if (static_cast<int>(sl->size()) != dim[current + 1]) {
+                xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the "
+                    "same size at each level: dimension %d has lists of %d and %d elements", current + 2,
+                    dim[current + 1], static_cast<int>(sl->size()));
+                return -1;
+            }
+            if (process_list(sl, current + 1, enc, xsink))
                 return -1;
         } else {
             if (check_type(n, xsink))

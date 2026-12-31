@@ -1715,6 +1715,9 @@ class QorePGBindArray {
 private:
     int ndim, size, allocated, elements;
     int dim[MAXDIM];
+    //! what the elements of each dimension are: not seen yet, lists or values
+    enum : unsigned char { LK_NONE = 0, LK_LIST, LK_VALUE };
+    unsigned char level_kind[MAXDIM] = {};
     char *ptr;
     qore_pg_array_header *hdr;
     qore_type_t type;
