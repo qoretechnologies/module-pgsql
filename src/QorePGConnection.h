@@ -1475,6 +1475,14 @@ protected:
     DLLLOCAL QoreValue getValue(int row, int col, ExceptionSink *xsink);
     // returns 0 for OK, -1 for error
     DLLLOCAL int parse(QoreString *str, const QoreListNode *args, ExceptionSink *xsink);
+
+    //! parses the SQL text: the %d and %s markers take their values from args, the placeholders from pvalues
+    /** @param pvalues the values of the placeholders, in their order; a placeholder without a value is bound as NULL
+    */
+    DLLLOCAL int parse(QoreString* str, const QoreListNode* args, const QoreListNode* pvalues, ExceptionSink* xsink);
+
+    DLLLOCAL int parseIntern(QoreString* str, const QoreListNode* args, bool use_pvalues,
+        const QoreListNode* pvalues, ExceptionSink* xsink);
     DLLLOCAL int add(QoreValue v, ExceptionSink *xsink);
     //! binds an int, float or number value as a money value; returns 0 for OK, -1 for error
     DLLLOCAL int addMoney(QoreValue v, parambuf* pb, ExceptionSink* xsink);
@@ -1524,6 +1532,9 @@ protected:
         ExceptionSink* xsink) const;
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
+
+    //! frees the parameters of the last bind
+    DLLLOCAL void resetParams();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
     //! Returns true if any column in res requires server-side follow-up (money or unknown type OID)
     DLLLOCAL bool needsServerFollowup() const;
@@ -1603,12 +1614,21 @@ public:
 
 class QorePgsqlPreparedStatement : public QorePgsqlStatement {
 protected:
+    //! the SQL text in the encoding of the connection, as it was prepared; parsed for each execution
     QoreString* sql;
+    //! the arguments given to prepare(): the values of all value markers, in their order
     QoreListNode* targs;
+    //! the arguments given to bind(): the values of the placeholders, in their order
+    QoreListNode* bargs = nullptr;
     // current row
     int crow;
     bool do_parse;
-    bool parsed;
+
+    //! parses a copy of the SQL text into the given text and statement and binds the values of the placeholders
+    /** the values are those of bind() if it was called, else those of prepare(); a placeholder without a value is
+        bound as NULL
+    */
+    DLLLOCAL int bindValues(QorePgsqlPreparedStatement& target, QoreString& text, ExceptionSink* xsink) const;
     //! streaming state (qore#10298)
     bool stream_active = false;
     bool stream_dropped_rows = false;
@@ -1635,7 +1655,7 @@ protected:
     }
 
 public:
-    DLLLOCAL QorePgsqlPreparedStatement(Datasource* ds) : QorePgsqlStatement(ds), sql(0), targs(0), crow(-1), do_parse(false), parsed(false) {
+    DLLLOCAL QorePgsqlPreparedStatement(Datasource* ds) : QorePgsqlStatement(ds), sql(0), targs(0), crow(-1), do_parse(false) {
     }
 
     DLLLOCAL ~QorePgsqlPreparedStatement() {

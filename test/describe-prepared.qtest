@@ -59,10 +59,13 @@ class PreparedDescriptionTest inherits QUnit::Test {
         stmt.exec();
         assertEq(42, stmt.fetchRows(-1)[0].id);
 
-        # Rebinding after a server error must also replace the numeric marker in the original SQL.
+        # After a server error, a new value of the numeric marker is given with prepare(), which writes it into the
+        # original SQL text; bind() gives the values of the placeholders only (Refs #10030).
         stmt.prepare("select %v::integer as id order by %d", 3, 2);
         assertThrows("DBI:PGSQL:ERROR", \stmt.describe());
         stmt.bind(42, 1);
+        assertThrows("DBI:PGSQL:BIND-ERROR", "2 values were bound for 1 placeholder", \stmt.describe());
+        stmt.prepare("select %v::integer as id order by %d", 42, 1);
         assertEq(("id",), keys stmt.describe());
         stmt.exec();
         assertEq(42, stmt.fetchRows(-1)[0].id);

@@ -1,0 +1,141 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+# Tests the values that the placeholders of a prepared statement are bound with:
+# - the arguments of prepare() give the values of all markers; those of %d and %s are written into the SQL text, and
+#   SQLStatement::bind() gives the values of the placeholders only, also before the first execution
+# - every placeholder is bound with each execution: one without a value is bound as NULL; more values than
+#   placeholders are refused
+# - an execution whose parse or bind fails leaves nothing for the next one: the statement is executed with the values
+#   bound next
+# - SQLStatement::describe() describes the statement with the values bound last
+# Runs against the PostgreSQL database given in QORE_DB_CONNSTR_PGSQL.
+
+%requires QUnit
+
+%exec-class PgsqlPlaceholderValuesTest
+
+class PgsqlPlaceholderValuesTest inherits QUnit::Test {
+    constructor() : QUnit::Test("PostgreSQL placeholder values", "1.0", \ARGV) {
+        addTestCase("%d and %s markers before the placeholders", \markersTest());
+        addTestCase("bind() before the first execution", \bindFirstTest());
+        addTestCase("fewer values than in the last execution", \fewerValuesTest());
+        addTestCase("an execution again after a failed bind", \failedBindTest());
+        addTestCase("an execution again after a failed first parse", \failedParseTest());
+        addTestCase("describe() with the values bound last", \describeTest());
+        set_return_value(main());
+    }
+
+    setUp() {
+        if (!ENV.QORE_DB_CONNSTR_PGSQL) {
+            testSkip("QORE_DB_CONNSTR_PGSQL is not set");
+        }
+    }
+
+    #! returns a connection in a transaction, as a commit frees the statements of the connection
+    private Datasource getConnection() {
+        return new Datasource(ENV.QORE_DB_CONNSTR_PGSQL);
+    }
+
+    markersTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %d::int as a, %s::text as b, %v::int as c, %v::text as d", 1, "'x'", 3, "y");
+        stmt.exec();
+        assertEq(({"a": 1, "b": "x", "c": 3, "d": "y"},), stmt.fetchRows());
+        stmt.bind(7, "z");
+        stmt.exec();
+        assertEq(({"a": 1, "b": "x", "c": 7, "d": "z"},), stmt.fetchRows());
+        stmt.bind(8, "w");
+        stmt.exec();
+        assertEq(({"a": 1, "b": "x", "c": 8, "d": "w"},), stmt.fetchRows());
+    }
+
+    bindFirstTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %d::int as a, %v::int as c, %v::text as d", 1, 3, "y");
+        # the %d marker keeps the value of prepare()
+        stmt.bind(9, "q");
+        stmt.exec();
+        assertEq(({"a": 1, "c": 9, "d": "q"},), stmt.fetchRows());
+        # a value for the %d marker given with bind() is one value more than the placeholders
+        stmt.bind(5, 9, "q");
+        assertThrows("DBI:PGSQL:BIND-ERROR", "3 values were bound for 2 placeholders", \stmt.exec());
+    }
+
+    fewerValuesTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v::int as a, %v::text as b, %v::text as c", 1, "a much longer text value", "c");
+        stmt.exec();
+        assertEq(({"a": 1, "b": "a much longer text value", "c": "c"},), stmt.fetchRows());
+        stmt.bind(5);
+        stmt.exec();
+        assertEq(({"a": 5, "b": NULL, "c": NULL},), stmt.fetchRows());
+        stmt.bind();
+        stmt.exec();
+        assertEq(({"a": NULL, "b": NULL, "c": NULL},), stmt.fetchRows());
+        # more values than placeholders are refused, naming both numbers
+        stmt.bind(6, "b", "c", "d");
+        assertThrows("DBI:PGSQL:BIND-ERROR", "4 values were bound for 3 placeholders", \stmt.exec());
+        stmt.bind(6, "b", "c");
+        stmt.exec();
+        assertEq(({"a": 6, "b": "b", "c": "c"},), stmt.fetchRows());
+    }
+
+    failedBindTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v::int as a, %v::text as b", 1, "a");
+        stmt.exec();
+        assertEq(({"a": 1, "b": "a"},), stmt.fetchRows());
+        # a hash without a type cannot be bound
+        stmt.bind(2, {"x": 1});
+        assertThrows("DBI:PGSQL:BIND-ERROR", \stmt.exec());
+        assertThrows("DBI:PGSQL:BIND-ERROR", \stmt.exec());
+        stmt.bind(3, "c");
+        stmt.exec();
+        assertEq(({"a": 3, "b": "c"},), stmt.fetchRows());
+        stmt.bind(4, "d");
+        stmt.exec();
+        assertEq(({"a": 4, "b": "d"},), stmt.fetchRows());
+    }
+
+    failedParseTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        # the first execution fails at the second placeholder, after the first was parsed
+        stmt.prepare("select %v::int as a, %v::text as b, %d::int as c", 1, {"x": 1}, 5);
+        assertThrows("DBI:PGSQL:BIND-ERROR", \stmt.exec());
+        stmt.bind(4, "d");
+        stmt.exec();
+        assertEq(({"a": 4, "b": "d", "c": 5},), stmt.fetchRows());
+    }
+
+    describeTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        # the type of an untyped placeholder comes from its value
+        stmt.prepare("select %v as a", 1);
+        assertEq(NT_INT, stmt.describe().a.type);
+        stmt.bind("x");
+        assertEq(NT_STRING, stmt.describe().a.type);
+        stmt.exec();
+        assertEq(({"a": "x"},), stmt.fetchRows());
+    }
+}

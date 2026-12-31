@@ -49,6 +49,19 @@
     |\c date|\c INTERVAL, \c TIMESTAMP|Relative date/time values are bound as interval data, absolute date/time values are bound as timestamp data
     |\c binary|\c BYTEA|Qore binary data is bound directly as bytea data.
 
+    @section pgsql_placeholder_values The Values of a Prepared Statement
+
+    The arguments of SQLStatement::prepare() give the values of all value
+    markers of the SQL text in their order: those of \c %d and \c %s markers are written into the text, and those of
+    the \c %v placeholders are bound.  SQLStatement::bind() gives the values of
+    the placeholders only, before or after the first execution; the \c %d and \c %s markers keep the values of
+    \c prepare().
+    - each execution binds every placeholder: one without a value is bound as \c NULL
+    - more values than placeholders raise a \c DBI:PGSQL:BIND-ERROR exception that names both numbers
+    - an execution whose bind fails leaves nothing of it for the next one, which binds the values given last
+    - SQLStatement::describe() describes the statement with the values
+      given last
+
     @section pgsql_binding_by_type Binding With an Explicit Type
 
     A value bound with @ref Qore::Pgsql::pgsql_bind "pgsql_bind()", or with a hash giving the type name in its

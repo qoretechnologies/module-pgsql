@@ -1829,7 +1829,10 @@ void QorePgsqlStatement::reset() {
     unknown_texts.clear();
     unknown_records.clear();
     unknown_record_arrays.clear();
+    resetParams();
+}
 
+void QorePgsqlStatement::resetParams() {
     if (allocated) {
         parambuf_list_t::iterator i = parambuf_list.begin();
         for (int j = 0; j < nParams; ++i, ++j) {
@@ -3490,6 +3493,16 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
 #define QPDC_BLOCK 2
 
 int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, ExceptionSink* xsink) {
+    return parseIntern(str, args, false, nullptr, xsink);
+}
+
+int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, const QoreListNode* pvalues,
+        ExceptionSink* xsink) {
+    return parseIntern(str, args, true, pvalues, xsink);
+}
+
+int QorePgsqlStatement::parseIntern(QoreString* str, const QoreListNode* args, bool use_pvalues,
+        const QoreListNode* pvalues, ExceptionSink* xsink) {
     char quote = 0;
     const char* p = str->c_str();
     QoreString tmp;
@@ -3565,6 +3578,9 @@ int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, Excepti
                 str->replace(offset, 2, tmp.c_str());
                 p = str->c_str() + offset + tmp.strlen();
                 tmp.clear();
+                if (use_pvalues) {
+                    v = pvalues ? pvalues->retrieveEntry(nParams) : QoreValue();
+                }
                 if (add(v, xsink))
                     return -1;
                 continue;
@@ -7695,20 +7711,39 @@ int QorePgsqlPreparedStatement::prepare(const QoreString& n_sql, const QoreListN
     }
 
     do_parse = n_parse;
-    parsed = false;
 
     return 0;
 }
 
 int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink) {
-    if (targs) {
-        targs->deref(xsink);
-        targs = 0;
+    if (bargs) {
+        bargs->deref(xsink);
+        bargs = nullptr;
         if (*xsink)
             return -1;
     }
 
-    targs = l.listRefSelf();
+    bargs = l.listRefSelf();
+    return 0;
+}
+
+int QorePgsqlPreparedStatement::bindValues(QorePgsqlPreparedStatement& target, QoreString& text, ExceptionSink* xsink) const {
+    // the arguments of prepare() give the values of the %d and %s markers, which are written into the text, and those
+    // of the placeholders unless bind() gave them
+    if (!bargs) {
+        return target.parse(&text, targs, xsink);
+    }
+    if (target.parse(&text, targs, bargs, xsink)) {
+        return -1;
+    }
+    // bind() gives the values of the placeholders only: a value more is refused, as it would otherwise be lost
+    // without a word (a program that gave the values of %d or %s markers with bind() gives them with prepare())
+    if (bargs->size() > static_cast<size_t>(target.nParams)) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "%d value%s bound for %d placeholder%s; the values of %%d and "
+            "%%s markers are given with prepare()", static_cast<int>(bargs->size()), bargs->size() == 1 ? " was" : "s were",
+            target.nParams, target.nParams == 1 ? "" : "s");
+        return -1;
+    }
     return 0;
 }
 
@@ -7719,7 +7754,7 @@ int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
     // open, so keep both the SQL and the parameter buffers local to this attempt.
     QoreString text(*sql);
     QorePgsqlPreparedStatement attempt(conn->getDs());
-    if (do_parse && attempt.parse(&text, targs, xsink)) {
+    if (do_parse && bindValues(attempt, text, xsink)) {
         return -1;
     }
     using Request = QorePGConnection::Request;
@@ -7748,32 +7783,23 @@ int QorePgsqlPreparedStatement::exec(ExceptionSink* xsink) {
     stream_total_rows = 0;
     crow = -1;
 
-    if (res)
-        QorePgsqlStatement::reset();
+    // the result and the parameters of the last execution
+    QorePgsqlStatement::reset();
 
+    // each execution parses a copy of the SQL text and binds all of its placeholders, so that a failed parse or bind
+    // leaves neither a half-parsed text nor parameters of its own for the next execution
+    QoreString text;
     if (do_parse) {
-        if (!parsed) {
-            if (parse(sql, targs, xsink)) {
-                conn->markIfPartlyCommitted(xsink);
-                return -1;
-            }
-            parsed = true;
-        } else if (targs) {
-            // rebind new arguments
-            ConstListIterator li(targs);
-            while (li.next()) {
-                if (add(li.getValue(), xsink)) {
-                    conn->markIfPartlyCommitted(xsink);
-                    return -1;
-                }
-            }
+        text = *sql;
+        if (bindValues(*this, text, xsink)) {
+            QorePgsqlStatement::reset();
+            conn->markIfPartlyCommitted(xsink);
+            return -1;
         }
     }
 
-    //printd(5, "QorePgsqlPreparedStatement::exec() this: %p do_parse: %d nParams: %d args: %p (len: %d) sql: %s\n",
-    //    this, do_parse, nParams, targs, targs ? targs->size() : 0, sql->c_str());
-
-    return execIntern(sql->c_str(), xsink, QpgTxControl::None, conn->getStreamRows() > 0 ? this : nullptr);
+    return execIntern(do_parse ? text.c_str() : sql->c_str(), xsink, QpgTxControl::None,
+        conn->getStreamRows() > 0 ? this : nullptr);
 }
 
 int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, ExceptionSink* xsink) {
@@ -8314,12 +8340,14 @@ void QorePgsqlPreparedStatement::reset(ExceptionSink* xsink) {
 
     if (do_parse)
         do_parse = false;
-    if (parsed)
-        parsed = false;
 
     if (targs) {
         targs->deref(xsink);
         targs = nullptr;
+    }
+    if (bargs) {
+        bargs->deref(xsink);
+        bargs = nullptr;
     }
 
     if (crow != -1)
