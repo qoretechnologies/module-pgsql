@@ -6,8 +6,9 @@
 # Tests the values that the placeholders of a prepared statement are bound with:
 # - the arguments of prepare() give the values of all markers; those of %d and %s are written into the SQL text, and
 #   SQLStatement::bind() gives the values of the placeholders only, also before the first execution
-# - every placeholder is bound with each execution: one without a value is bound as NULL; more values than
-#   placeholders are refused
+# - every placeholder is bound with each execution: one without a value is bound as NULL; a value more than
+#   placeholders is not sent to the server, and it is refused in a text with %d or %s markers, whose values are given
+#   with prepare()
 # - an execution whose parse or bind fails leaves nothing for the next one: the statement is executed with the values
 #   bound next
 # - SQLStatement::describe() describes the statement with the values bound last
@@ -25,6 +26,8 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         addTestCase("an execution again after a failed bind", \failedBindTest());
         addTestCase("an execution again after a failed first parse", \failedParseTest());
         addTestCase("describe() with the values bound last", \describeTest());
+        addTestCase("more values than placeholders", \surplusValuesTest());
+        addTestCase("binary values bound again", \binaryRebindTest());
         set_return_value(main());
     }
 
@@ -84,9 +87,13 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         stmt.bind();
         stmt.exec();
         assertEq(({"a": NULL, "b": NULL, "c": NULL},), stmt.fetchRows());
-        # more values than placeholders are refused, naming both numbers
+        # a value more than placeholders is not sent
         stmt.bind(6, "b", "c", "d");
-        assertThrows("DBI:PGSQL:BIND-ERROR", "4 values were bound for 3 placeholders", \stmt.exec());
+        stmt.exec();
+        assertEq(({"a": 6, "b": "b", "c": "c"},), stmt.fetchRows());
+        stmt.bind(7, "b", "c");
+        stmt.exec();
+        assertEq(({"a": 7, "b": "b", "c": "c"},), stmt.fetchRows());
         stmt.bind(6, "b", "c");
         stmt.exec();
         assertEq(({"a": 6, "b": "b", "c": "c"},), stmt.fetchRows());
@@ -137,5 +144,80 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         assertEq(NT_STRING, stmt.describe().a.type);
         stmt.exec();
         assertEq(({"a": "x"},), stmt.fetchRows());
+    }
+
+    surplusValuesTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        # the form of an insert whose output values have no placeholder ("returning"): one value more, three
+        # executions
+        ds.exec("create temporary table pgsql_surplus_values (id serial primary key, name text) on commit drop");
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("insert into pgsql_surplus_values (name) values (%v) returning id");
+            list<int> ids;
+            foreach string name in (("a", "b", "c")) {
+                stmt.execArgs((name, NULL));
+                ids += stmt.fetchRows()[0].id;
+            }
+            assertEq(3, ids.size());
+            assertEq(("a", "b", "c"), ds.select("select name from pgsql_surplus_values order by id").name);
+        }
+        # a statement without a placeholder: a value bound is not sent
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("select 1::int as a");
+            stmt.bind(2);
+            stmt.exec();
+            assertEq(({"a": 1},), stmt.fetchRows());
+            stmt.bind(2, 3);
+            stmt.exec();
+            assertEq(({"a": 1},), stmt.fetchRows());
+        }
+        # with a %d marker, a value more is refused, also without a placeholder
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("select %d::int as a", 1);
+            stmt.exec();
+            assertEq(({"a": 1},), stmt.fetchRows());
+            stmt.bind(2);
+            assertThrows("DBI:PGSQL:BIND-ERROR", "1 value was bound for 0 placeholders", \stmt.exec());
+            stmt.bind();
+            stmt.exec();
+            assertEq(({"a": 1},), stmt.fetchRows());
+        }
+        # with a %s marker and a placeholder
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("select %s::text as a, %v::int as b", "'x'", 1);
+            stmt.bind(2, 3);
+            assertThrows("DBI:PGSQL:BIND-ERROR", "2 values were bound for 1 placeholder", \stmt.exec());
+            stmt.bind(2);
+            stmt.exec();
+            assertEq(({"a": "x", "b": 2},), stmt.fetchRows());
+        }
+    }
+
+    binaryRebindTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v::bytea as a, length(%v::bytea) as n");
+        # each execution binds the values bound last; a binary value bound before is released by the next bind()
+        foreach string str in (("first value", "second", "the third value")) {
+            binary b = binary(str);
+            stmt.bind(b, b);
+            stmt.exec();
+            assertEq(({"a": b, "n": str.size()},), stmt.fetchRows(), str);
+        }
+        # two different values
+        stmt.bind(binary("x"), binary("yz"));
+        stmt.exec();
+        assertEq(({"a": binary("x"), "n": 2},), stmt.fetchRows());
     }
 }

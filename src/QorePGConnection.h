@@ -199,6 +199,9 @@ typedef struct {
 
 #define MAXDIM 6
 
+//! the largest value that PostgreSQL takes for a field, in bytes (MaxAllocSize on the server: 1 GB - 1)
+static constexpr size_t QPG_MAX_FIELD_SIZE = 0x3fffffff;
+
 typedef signed int int32;
 
 typedef int32 AbsoluteTime;
@@ -1456,6 +1459,8 @@ protected:
     //! Preserved PQcmdTuples() count when rows were collected into a single PGresult via PQcopyResult (qore#10298)
     int cmd_tuples = -1;
     int nParams, allocated;
+    //! the number of %d and %s markers in the SQL text parsed last; their values are written into the text
+    int text_markers = 0;
     Oid *paramTypes;
     char **paramValues;
     int *paramLengths, *paramFormats;
@@ -1713,7 +1718,9 @@ public:
 
 class QorePGBindArray {
 private:
-    int ndim, size, allocated, elements;
+    int ndim;
+    //! the bytes written and allocated; never more than QPG_MAX_FIELD_SIZE
+    size_t size, allocated;
     int dim[MAXDIM];
     //! what the elements of each dimension are: not seen yet, lists or values
     enum : unsigned char { LK_NONE = 0, LK_LIST, LK_VALUE };
@@ -1734,7 +1741,8 @@ private:
     DLLLOCAL int process_list(const QoreListNode *l, int current, const QoreEncoding *enc, ExceptionSink *xsink);
     // returns -1 for exception, 0 for OK
     DLLLOCAL int bind(QoreValue n, const QoreEncoding *enc, ExceptionSink *xsink);
-    DLLLOCAL void check_size(int size);
+    //! makes room for an element of \a len bytes (-1 for NULL) and writes its length; returns -1 for exception
+    DLLLOCAL int check_size(int64 len, ExceptionSink* xsink);
 
 public:
     DLLLOCAL QorePGBindArray(QorePGConnection *r_conn);
@@ -1746,6 +1754,8 @@ public:
     DLLLOCAL int getSize() const;
     DLLLOCAL int getFormat() const { return format; }
     DLLLOCAL qore_pg_array_header *getHeader();
+    //! true when the array has no element (every list of a dimension is empty); it is bound as an empty array
+    DLLLOCAL bool isEmpty() const { return !hdr; }
 };
 
 #endif

@@ -18,7 +18,7 @@
 
     Note that binding by placeholder is not required or supported by this driver as PostgreSQL returns values directly; Qore DBI placeholder buffer specifications are ignored when the pgsql driver is used.
 
-    When binding arrays, all data types in the Qore list must be identical. When binding multi-dimensional arrays, the number of elements in each list in each array dimension must be the same. These are PostgreSQL restrictions (at least up to version 8.2).
+    When binding arrays, all data types in the Qore list must be identical. When binding multi-dimensional arrays, the number of elements in each list in each array dimension must be the same. These are PostgreSQL restrictions (at least up to version 8.2). A list whose lists are all empty is bound as an empty list is: as \c NULL, and with @ref Qore::Pgsql::pgsql_bind_array "pgsql_bind_array()" as an empty array. The binary form of an array is limited to what the server takes for a value (1 GB); a larger array raises a \c DBI:PGSQL:ARRAY-ERROR exception.
 
     When retrieving PostgreSQL data, PostgreSQL types are converted to Qore types as per @ref pgsql_to_qore.
 
@@ -57,7 +57,9 @@
     the placeholders only, before or after the first execution; the \c %d and \c %s markers keep the values of
     \c prepare().
     - each execution binds every placeholder: one without a value is bound as \c NULL
-    - more values than placeholders raise a \c DBI:PGSQL:BIND-ERROR exception that names both numbers
+    - a value more than placeholders is not sent to the server; in a text with \c %d or \c %s markers, more values
+      than placeholders raise a \c DBI:PGSQL:BIND-ERROR exception that names both numbers, as the values of these
+      markers are given with \c prepare()
     - an execution whose bind fails leaves nothing of it for the next one, which binds the values given last
     - SQLStatement::describe() describes the statement with the values
       given last
