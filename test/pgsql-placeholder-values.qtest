@@ -28,6 +28,7 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         addTestCase("describe() with the values bound last", \describeTest());
         addTestCase("more values than placeholders", \surplusValuesTest());
         addTestCase("binary values bound again", \binaryRebindTest());
+        addTestCase("escaped characters", \escapeTest());
         set_return_value(main());
     }
 
@@ -219,5 +220,25 @@ class PgsqlPlaceholderValuesTest inherits QUnit::Test {
         stmt.bind(binary("x"), binary("yz"));
         stmt.exec();
         assertEq(({"a": binary("x"), "n": 2},), stmt.fetchRows());
+    }
+
+    escapeTest() {
+        Datasource ds = getConnection();
+        on_exit ds.rollback();
+        # a backslash before % or : is removed by bytes: a multi-byte character before it changes nothing
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select 'äöü' as a, 7 \\% 4 as m, %v::int as v", 5);
+        stmt.exec();
+        assertEq(({"a": "äöü", "m": 3, "v": 5},), stmt.fetchRows());
+        # the character after the escaped one is read: a quote right after it starts a string
+        SQLStatement stmt2(ds);
+        on_exit stmt2.close();
+        stmt2.prepare("select 5 \\%'3'::int as m, %v::int as v, '%v' as t", 7);
+        stmt2.exec();
+        assertEq(({"m": 2, "v": 7, "t": "%v"},), stmt2.fetchRows());
+        # the same with Datasource::selectRow()
+        assertEq({"a": "äöü", "m": 3, "v": 5}, ds.selectRow("select 'äöü' as a, 7 \\% 4 as m, %v::int as v", 5));
+        assertEq({"m": 2, "v": 7}, ds.selectRow("select 5 \\%'3'::int as m, %v::int as v", 7));
     }
 }

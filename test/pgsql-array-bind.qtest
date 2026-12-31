@@ -10,6 +10,7 @@
 # - a list whose lists are all empty is bound as an empty list is: as NULL, and with pgsql_bind_array() as an empty
 #   array
 # - an element of a typed array that is a weak or opaque reference is bound as its target
+# - a list of lists in a typed array is an array of all of its dimensions, with the same rules
 # Runs against the PostgreSQL database given in QORE_DB_CONNSTR_PGSQL.
 
 %allow-opaque-references
@@ -26,6 +27,7 @@ class PgsqlArrayBindTest inherits QUnit::Test {
         addTestCase("arrays whose first elements are NULL", \nullFirstTest());
         addTestCase("references in typed arrays", \referenceTest());
         addTestCase("arrays whose lists are all empty", \emptyInnerTest());
+        addTestCase("typed multi-dimensional arrays", \typedMultiDimTest());
         set_return_value(main());
     }
 
@@ -129,6 +131,19 @@ class PgsqlArrayBindTest inherits QUnit::Test {
                 pgsql_bind_array(v), pgsql_bind_array(()), pgsql_bind_array(v));
             assertEq({"a": (), "e": (), "c": 0}, row, sprintf("%y", v));
         }
+        # one statement: an array, then lists of empty lists, then an array again
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("select %v::int[] as v, %v::int[] as p");
+            foreach list<auto> v in (((1, 2), (3, 4)), ((), ()), ((5, 6), (7, 8))) {
+                stmt.bind(v, pgsql_bind_array(v));
+                stmt.exec();
+                # a plain list of empty lists is NULL, with pgsql_bind_array() an empty array
+                auto expected = v[0] ? v : NULL;
+                assertEq(({"v": expected, "p": v[0] ? v : ()},), stmt.fetchRows(), sprintf("%y", v));
+            }
+        }
         # lists of different sizes are refused, also when one is empty
         assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 0 and 1 elements",
             \ds.selectRow(), ("select %v as v", ((), (1,))));
@@ -136,5 +151,29 @@ class PgsqlArrayBindTest inherits QUnit::Test {
             \ds.selectRow(), ("select %v as v", ((1,), ())));
         assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 0 and 1 elements",
             \ds.selectRow(), ("select %v::int[] as v", pgsql_bind_array(((), (1,)))));
+    }
+
+    typedMultiDimTest() {
+        Datasource ds(ENV.QORE_DB_CONNSTR_PGSQL);
+        on_exit ds.rollback();
+        hash<auto> row = ds.selectRow("select %v as v, %v::text as t, array_ndims(%v) as n",
+            {"^pgtype^": "int4[]", "^value^": ((1, 2), (3, 4))}, {"^pgtype^": "int4[]", "^value^": ((1, 2), (3, 4))},
+            {"^pgtype^": "int4[]", "^value^": ((1, 2), (3, 4))});
+        assertEq({"v": ((1, 2), (3, 4)), "t": "{{1,2},{3,4}}", "n": 2}, row);
+        list<auto> three = ((("a", "b"), ("c", NULL)), (("e", "f\"g"), ("h", "i")));
+        row = ds.selectRow("select %v as v, array_ndims(%v) as n", {"^pgtype^": "text[]", "^value^": three},
+            {"^pgtype^": "text[]", "^value^": three});
+        assertEq({"v": three, "n": 3}, row);
+        # lists whose lists are all empty: an empty array
+        row = ds.selectRow("select %v::text as t", {"^pgtype^": "int4[]", "^value^": ((), ())});
+        assertEq("{}", row.t);
+        # arrays that are not rectangular are refused
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 2 and 1 elements", \ds.selectRow(),
+            ("select %v as v", {"^pgtype^": "int4[]", "^value^": ((1, 2), (3,))}));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 1 has a list and a value", \ds.selectRow(),
+            ("select %v as v", {"^pgtype^": "int4[]", "^value^": ((1, 2), 3)}));
+        assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 0 and 1 elements", \ds.selectRow(),
+            ("select %v as v", {"^pgtype^": "text[]", "^value^": ((), ("a",))}));
+        assertEq(1, ds.selectRow("select 1 as v").v);
     }
 }

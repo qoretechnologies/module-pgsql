@@ -53,11 +53,11 @@
 
     The arguments of SQLStatement::prepare() give the values of all value
     markers of the SQL text in their order: those of \c %d and \c %s markers are written into the text, and those of
-    the \c %v placeholders are bound.  SQLStatement::bind() gives the values of
-    the placeholders only, before or after the first execution; the \c %d and \c %s markers keep the values of
-    \c prepare().
+    the \c %v placeholders are bound.  SQLStatement::bind(), SQLStatement::bindArgs() and the values given to
+    SQLStatement::exec() and SQLStatement::execArgs() give the values of the placeholders only, before or after the
+    first execution; the \c %d and \c %s markers keep the values of \c prepare().
     - each execution binds every placeholder: one without a value is bound as \c NULL
-    - a value more than placeholders is not sent to the server; in a text with \c %d or \c %s markers, more values
+    - surplus values (more values than placeholders) are not sent to the server; in a text with \c %d or \c %s markers, more values
       than placeholders raise a \c DBI:PGSQL:BIND-ERROR exception that names both numbers, as the values of these
       markers are given with \c prepare()
     - an execution whose bind fails leaves nothing of it for the next one, which binds the values given last

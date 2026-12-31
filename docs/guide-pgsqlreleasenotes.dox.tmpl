@@ -6,7 +6,7 @@
 
     @section pgsql313 pgsql Driver Version 3.13
     - \c SQLStatement::bind() gives the values of the placeholders of a prepared statement only, also before its first
-      execution, and a value more than placeholders is not sent (an error that names both numbers in a text with
+      execution, and surplus values are not sent (an error that names both numbers in a text with
       \c %d or \c %s markers); the values of \c %d and
       \c %s markers are those of \c prepare(): a program that gave values of \c %d or \c %s with \c bind() gives them
       with \c prepare() (see @ref pgsql_placeholder_values)
@@ -15,6 +15,10 @@
       weak or opaque reference is bound as its target; a list whose lists are all empty is bound as an empty list is:
       as \c NULL, and with \c pgsql_bind_array() as an empty array
     - an array whose first elements are \c NULL is bound with the type of its other elements
+    - a list of lists given with an array type in \c "^pgtype^" is bound as an array of all of its dimensions, with the
+      same rules as other arrays
+    - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,
+      and the character after the escaped one is read as SQL (a quote there starts a string)
     - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as
       chunks arrive from PostgreSQL (raising \c DBI:PGSQL:RESPONSE-SIZE-ERROR and cancelling the rest of the query;
       see @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/10298">qore issue 10298</a>)
