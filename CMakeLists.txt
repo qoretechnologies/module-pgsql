@@ -25,7 +25,7 @@ else()
     message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++17 support. Please use a different C++ compiler.")
 endif()
 
-find_package(Qore 0.9 REQUIRED)
+find_package(Qore 3.0 REQUIRED)
 qore_find_pthreads()
 
 if (DEFINED ENV{PostgreSQL_INCLUDE_DIR})
