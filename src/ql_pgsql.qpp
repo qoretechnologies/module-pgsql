@@ -429,7 +429,7 @@ db.exec("insert into t (d) values (%v)", pgsql_bind(PG_TYPE_DATE, 2040-01-05T00:
     @code{.py}
 # we use pgsql_bind() to bind a money type by value, otherwise the server would raise an error
 my float $amount = 400.56;
-my *hash $results = $db.select("select * from table where amount > %v", pgsql_bind(PG_TYPE_CASH, $amount));
+my *hash $results = $db.select("select * from orders where amount > %v", pgsql_bind(PG_TYPE_CASH, $amount));
     @endcode
     See @ref pgsql_money for how money values are bound and returned.
 
