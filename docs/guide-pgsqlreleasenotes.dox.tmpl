@@ -20,6 +20,8 @@
       same rules as other arrays
     - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,
       and the character after the escaped one is read as SQL (a quote there starts a string)
+    - an empty \c tsquery value, also in an array or an anonymous record, is returned as an empty string with servers that
+      do not read its binary format, such as PostgreSQL 18.6
 
     @section pgsql313 pgsql Driver Version 3.13
     - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as

@@ -98,7 +98,18 @@ class PgsqlUnknownTypesTest inherits Test {
         assertEq(NULL, r.n);
         assertEq("'fat' & 'cats'", r.qv);
         assertEq("", r.qe);
+        assertEq("string", r.qe.type());
         assertEq(NULL, r.qn);
+
+        # an empty tsquery among other values, in an array and in an anonymous record
+        r = ds.selectRow(
+            "select array[''::tsquery, 'a & b'::tsquery, null, ''::tsquery] as qa, "
+            "row(''::tsquery, 1, 'c'::tsquery) as qr, row(''::tsquery, 1, 'c'::tsquery)::text as qr_txt");
+        assertEq(("", "'a' & 'b'", NULL, ""), r.qa);
+        assertEq(r.qr_txt, r.qr);
+
+        # only empty values
+        assertEq({"q": ("", "")}, ds.select("select ''::tsquery as q from generate_series(1, 2)"));
     }
 
     arrayTypesTest() {

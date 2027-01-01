@@ -3978,6 +3978,12 @@ static int qpg_append_str_checked(std::string& out, const char* data, size_t len
     return 0;
 }
 
+//! returns true for the binary form of a tsquery without nodes: a node count of 0
+static bool qpg_is_empty_tsquery(Oid oid, const char* data, int len) {
+    static const char no_nodes[4] = {0, 0, 0, 0};
+    return oid == TSQUERYOID && len == static_cast<int>(sizeof(no_nodes)) && !memcmp(data, no_nodes, sizeof(no_nodes));
+}
+
 static int qpg_append_record_field(const std::string& val, std::string& out, size_t max_len, ExceptionSink* xsink) {
     bool needs_quote = val.empty();
     if (!needs_quote) {
@@ -4602,6 +4608,13 @@ int QorePgsqlStatement::checkResultUnknownTypes(ExceptionSink* xsink) {
             sql.push_back('$');
             sql.append(std::to_string(k + 1));
             const BinItem& item = batch_items[start + k];
+            if (qpg_is_empty_tsquery(item.oid, item.data, item.len)) {
+                // the server does not read this value back in binary format (PostgreSQL 18.6); its text is empty
+                ptypes[k] = TEXTOID;
+                pvals[k] = "";
+                plens[k] = 0;
+                continue;
+            }
             ptypes[k] = item.oid;
             pvals[k] = item.data;
             plens[k] = item.len;
