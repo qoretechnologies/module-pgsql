@@ -163,7 +163,7 @@
       a silent first host no longer prevents a connection to a healthy later host. Each selected
       endpoint receives its own timeout; authentication failures still stop immediately, and
       cancellation remains effective while connecting. This also applies when reopening a connection
-    - @ref pgsql_bind_array() binds an empty list using the array type that the SQL statement expects
+    - @ref Qore::Pgsql::pgsql_bind_array "pgsql_bind_array()" binds an empty list using the array type that the SQL statement expects
     - empty PostgreSQL arrays are returned as empty lists reliably; reading an empty array
       could previously cause excessive memory use or terminate the process
     - a connection attempt ends as soon as its thread is cancelled or its %Qore \c Program is interrupted
@@ -326,7 +326,7 @@
     - added support for the \c XML, \c JSON, and \c JSONB types
       (<a href="https://github.com/qoretechnologies/qore/issues/4448">issue 4448</a>)
 
-    @section pgsql311 pgsql Driver Version 3.1.1
+    @section pgsql3_1_1 pgsql Driver Version 3.1.1
     - fixed a bug handling server disconnections and automatic reconnections
       (<a href="https://github.com/qoretechnologies/qore/issues/4368">issue 4368</a>)
 
