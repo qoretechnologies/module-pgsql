@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-pgsql-module
-Version: 3.5.0
+Version: 3.14.0
 Release: 1%{?dist}
 Summary: PostgreSQL database driver for Qore
 License: LGPL-2.1-or-later OR MIT

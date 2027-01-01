@@ -4,12 +4,11 @@
 
     @tableofcontents
 
-    @section pgsql313 pgsql Driver Version 3.13
+    @section pgsql314 pgsql Driver Version 3.14
     - \c SQLStatement::bind() gives the values of the placeholders of a prepared statement only, also before its first
-      execution, and surplus values are not sent (an error that names both numbers in a text with
-      \c %d or \c %s markers); the values of \c %d and
-      \c %s markers are those of \c prepare(): a program that gave values of \c %d or \c %s with \c bind() gives them
-      with \c prepare() (see @ref pgsql_placeholder_values)
+      execution, and surplus values are not sent (an error that names both numbers in a text with \c %d or \c %s
+      markers); the values of \c %d and \c %s markers are those of \c prepare(), so they are given with \c prepare()
+      and not with \c bind() (see @ref pgsql_placeholder_values)
     - a list of lists is bound as a multi-dimensional array with all of its dimensions, and one whose lists at a level
       differ in size or mix lists and values raises \c DBI:PGSQL:ARRAY-ERROR; an element of a typed array that is a
       weak or opaque reference is bound as its target; a list whose lists are all empty is bound as an empty list is:
@@ -21,6 +20,8 @@
       same rules as other arrays
     - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,
       and the character after the escaped one is read as SQL (a quote there starts a string)
+
+    @section pgsql313 pgsql Driver Version 3.13
     - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as
       chunks arrive from PostgreSQL (raising \c DBI:PGSQL:RESPONSE-SIZE-ERROR and cancelling the rest of the query;
       see @ref pgsqloptionsguide) (<a href="https://github.com/qoretechnologies/qore/issues/10298">qore issue 10298</a>)
