@@ -7776,6 +7776,12 @@ int QorePgsqlPreparedStatement::exec(ExceptionSink* xsink) {
     return execIntern(sql->c_str(), xsink, QpgTxControl::None, conn->getStreamRows() > 0 ? this : nullptr);
 }
 
+//! returns the description of the exception, or the given text if there is no exception with a description
+static std::string get_exception_desc(ExceptionSink* xsink, const char* fallback_msg) {
+    QoreValue desc = *xsink ? xsink->getExceptionDesc() : QoreValue();
+    return desc.getType() == NT_STRING ? QoreStringValueHelper(desc)->c_str() : fallback_msg;
+}
+
 int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, ExceptionSink* xsink) {
     if (!stream_active) {
         return 0;
@@ -7788,9 +7794,7 @@ int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, Exceptio
         }
         stream_active = false;
         stream_error = true;
-        const QoreStringNode* desc = (*xsink && xsink->getExceptionDesc().getType() == NT_STRING)
-            ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
-        stream_error_msg = desc ? desc->c_str() : fallback_msg;
+        stream_error_msg = get_exception_desc(xsink, fallback_msg);
         return -1;
     };
     if (*xsink) {
@@ -7937,9 +7941,7 @@ int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, Exceptio
             }
             if (conn->get() && PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
                 stream_error = true;
-                const QoreStringNode* desc = xsink->getExceptionDesc().getType() == NT_STRING
-                    ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
-                stream_error_msg = desc ? desc->c_str() : "error checking PostgreSQL session time zone";
+                stream_error_msg = get_exception_desc(xsink, "error checking PostgreSQL session time zone");
                 return -1;
             }
             return 0;
