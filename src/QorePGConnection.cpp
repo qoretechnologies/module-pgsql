@@ -1920,6 +1920,20 @@ QoreListNode* QorePgsqlStatement::getArray(int type, qore_pg_data_func_t func, c
     return l;
 }
 
+//! reads the sizes of the dimensions of a binary array; returns their number, or -1 if an exception was raised
+static int qpg_get_array_dims(const void* data, int len, int (&dim)[MAXDIM], ExceptionSink* xsink) {
+    const qore_pg_array_header* ah = static_cast<const qore_pg_array_header*>(data);
+    int ndim = len < 12 ? -1 : static_cast<int>(ntohl(ah->ndim));
+    if (ndim < 0 || ndim > MAXDIM || len < 12 + 8 * ndim) {
+        xsink->raiseException("DBI:PGSQL:TYPE-ERROR", "malformed binary array: %d bytes with %d dimensions", len, ndim);
+        return -1;
+    }
+    for (int i = 0; i < ndim; ++i) {
+        dim[i] = static_cast<int>(ntohl(ah->info[i].dim));
+    }
+    return ndim;
+}
+
 // converts from PostgreSQL data types to Qore data
 QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
     void* data = PQgetvalue(res, row, col);
@@ -1952,11 +1966,10 @@ QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
         int ext_elem_oid;
         qore_pg_data_func_t ext_arr_func;
         if (conn->getExtensionArrayDataFunc(type, ext_elem_oid, ext_arr_func)) {
-            qore_pg_array_header* ah = (qore_pg_array_header*)data;
-            int ndim = ntohl(ah->ndim);
-            int dim[ndim];
-            for (int di = 0; di < ndim; ++di) {
-                dim[di] = ntohl(ah->info[di].dim);
+            int dim[MAXDIM];
+            int ndim = qpg_get_array_dims(data, len, dim, xsink);
+            if (ndim < 0) {
+                return QoreValue();
             }
             char* array_data = ((char*)data) + 12 + 8 * ndim;
             return getArray(ext_elem_oid, ext_arr_func, array_data, 0, ndim, dim);
@@ -1988,16 +2001,10 @@ QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
     }
 
     //printd(5, "QorePgsqlStatement::getValue(row: %d, col: %d) ARRAY type: %d this: %p len: %d\n", row, col, type, this, len);
-    qore_pg_array_header *ah = (qore_pg_array_header *)data;
-    int ndim = ntohl(ah->ndim);
-    //int oid  = ntohl(ah->oid);
-    //printd(5, "array dimensions %d, oid: %d\n", ndim, oid);
-    int dim[ndim];
-    //int lBound[ndim];
-    for (int i = 0; i < ndim; ++i) {
-        dim[i]    = ntohl(ah->info[i].dim);
-        //lBound[i] = ntohl(ah->info[i].lBound);
-        //printd(5, "%d: dim: %d lBound: %d\n", i, dim[i], lBound[i]);
+    int dim[MAXDIM];
+    int ndim = qpg_get_array_dims(data, len, dim, xsink);
+    if (ndim < 0) {
+        return QoreValue();
     }
 
     char* array_data = ((char*)data) + 12 + 8 * ndim;
