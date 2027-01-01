@@ -199,6 +199,9 @@ typedef struct {
 
 #define MAXDIM 6
 
+//! the largest value that PostgreSQL takes for a field, in bytes (MaxAllocSize on the server: 1 GB - 1)
+static constexpr size_t QPG_MAX_FIELD_SIZE = 0x3fffffff;
+
 typedef signed int int32;
 
 typedef int32 AbsoluteTime;
@@ -1456,6 +1459,8 @@ protected:
     //! Preserved PQcmdTuples() count when rows were collected into a single PGresult via PQcopyResult (qore#10298)
     int cmd_tuples = -1;
     int nParams, allocated;
+    //! the number of %d and %s markers in the SQL text parsed last; their values are written into the text
+    int text_markers = 0;
     Oid *paramTypes;
     char **paramValues;
     int *paramLengths, *paramFormats;
@@ -1475,6 +1480,14 @@ protected:
     DLLLOCAL QoreValue getValue(int row, int col, ExceptionSink *xsink);
     // returns 0 for OK, -1 for error
     DLLLOCAL int parse(QoreString *str, const QoreListNode *args, ExceptionSink *xsink);
+
+    //! parses the SQL text: the %d and %s markers take their values from args, the placeholders from pvalues
+    /** @param pvalues the values of the placeholders, in their order; a placeholder without a value is bound as NULL
+    */
+    DLLLOCAL int parse(QoreString* str, const QoreListNode* args, const QoreListNode* pvalues, ExceptionSink* xsink);
+
+    DLLLOCAL int parseIntern(QoreString* str, const QoreListNode* args, bool use_pvalues,
+        const QoreListNode* pvalues, ExceptionSink* xsink);
     DLLLOCAL int add(QoreValue v, ExceptionSink *xsink);
     //! binds an int, float or number value as a money value; returns 0 for OK, -1 for error
     DLLLOCAL int addMoney(QoreValue v, parambuf* pb, ExceptionSink* xsink);
@@ -1524,6 +1537,9 @@ protected:
         ExceptionSink* xsink) const;
     DLLLOCAL QoreListNode* getArray(int type, qore_pg_data_func_t func, char *&array_data, int current, int ndim, int dim[]);
     DLLLOCAL void reset();
+
+    //! frees the parameters of the last bind
+    DLLLOCAL void resetParams();
     DLLLOCAL QoreHashNode* getSingleRowIntern(ExceptionSink* xsink, int row = 0);
     //! Returns true if any column in res requires server-side follow-up (money or unknown type OID)
     DLLLOCAL bool needsServerFollowup() const;
@@ -1603,12 +1619,21 @@ public:
 
 class QorePgsqlPreparedStatement : public QorePgsqlStatement {
 protected:
+    //! the SQL text in the encoding of the connection, as it was prepared; parsed for each execution
     QoreString* sql;
+    //! the arguments given to prepare(): the values of all value markers, in their order
     QoreListNode* targs;
+    //! the arguments given to bind(): the values of the placeholders, in their order
+    QoreListNode* bargs = nullptr;
     // current row
     int crow;
     bool do_parse;
-    bool parsed;
+
+    //! parses a copy of the SQL text into the given text and statement and binds the values of the placeholders
+    /** the values are those of bind() if it was called, else those of prepare(); a placeholder without a value is
+        bound as NULL
+    */
+    DLLLOCAL int bindValues(QorePgsqlPreparedStatement& target, QoreString& text, ExceptionSink* xsink) const;
     //! streaming state (qore#10298)
     bool stream_active = false;
     bool stream_dropped_rows = false;
@@ -1635,7 +1660,8 @@ protected:
     }
 
 public:
-    DLLLOCAL QorePgsqlPreparedStatement(Datasource* ds) : QorePgsqlStatement(ds), sql(0), targs(0), crow(-1), do_parse(false), parsed(false) {
+    DLLLOCAL QorePgsqlPreparedStatement(Datasource* ds) : QorePgsqlStatement(ds), sql(0), targs(0), crow(-1),
+            do_parse(false) {
     }
 
     DLLLOCAL ~QorePgsqlPreparedStatement() {
@@ -1693,8 +1719,13 @@ public:
 
 class QorePGBindArray {
 private:
-    int ndim, size, allocated, elements;
+    int ndim;
+    //! the bytes written and allocated; never more than QPG_MAX_FIELD_SIZE
+    size_t size, allocated;
     int dim[MAXDIM];
+    //! what the elements of each dimension are: not seen yet, lists or values
+    enum : unsigned char { LK_NONE = 0, LK_LIST, LK_VALUE };
+    unsigned char level_kind[MAXDIM] = {};
     char *ptr;
     qore_pg_array_header *hdr;
     qore_type_t type;
@@ -1711,7 +1742,8 @@ private:
     DLLLOCAL int process_list(const QoreListNode *l, int current, const QoreEncoding *enc, ExceptionSink *xsink);
     // returns -1 for exception, 0 for OK
     DLLLOCAL int bind(QoreValue n, const QoreEncoding *enc, ExceptionSink *xsink);
-    DLLLOCAL void check_size(int size);
+    //! makes room for an element of \a len bytes (-1 for NULL) and writes its length; returns -1 for exception
+    DLLLOCAL int check_size(int64 len, ExceptionSink* xsink);
 
 public:
     DLLLOCAL QorePGBindArray(QorePGConnection *r_conn);
@@ -1723,6 +1755,8 @@ public:
     DLLLOCAL int getSize() const;
     DLLLOCAL int getFormat() const { return format; }
     DLLLOCAL qore_pg_array_header *getHeader();
+    //! true when the array has no element (every list of a dimension is empty); it is bound as an empty array
+    DLLLOCAL bool isEmpty() const { return !hdr; }
 };
 
 #endif

@@ -41,7 +41,10 @@ class GitLabApi:
         # Do not print exceptions, URLs with credentials, response bodies or tokens.
         for headers in self.headers:
             try:
-                request = Request(self.base + path, headers=headers)
+                request = Request(self.base + path)
+                for header, token in headers.items():
+                    # not sent to the address of a redirect, such as an object store for artifacts
+                    request.add_unredirected_header(header, token)
                 with urlopen(request, timeout=15) as response:
                     return json.load(response)
             except (OSError, URLError, HTTPException, ValueError):

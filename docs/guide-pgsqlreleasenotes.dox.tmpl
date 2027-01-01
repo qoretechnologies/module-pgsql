@@ -4,6 +4,26 @@
 
     @tableofcontents
 
+    @section pgsql314 pgsql Driver Version 3.14
+    - \c SQLStatement::bind() gives the values of the placeholders of a prepared statement only, also before its first
+      execution, and surplus values are not sent (an error that names both numbers in a text with \c %d or \c %s
+      markers); the values of \c %d and \c %s markers are those of \c prepare(), so they are given with \c prepare()
+      and not with \c bind() (see @ref pgsql_placeholder_values)
+    - a list of lists is bound as a multi-dimensional array with all of its dimensions, and one whose lists at a level
+      differ in size or mix lists and values raises \c DBI:PGSQL:ARRAY-ERROR; an element of a typed array that is a
+      weak or opaque reference is bound as its target; a list whose lists are all empty is bound as an empty list is:
+      as \c NULL, and with \c pgsql_bind_array() as an empty array
+    - an array whose first elements are \c NULL is bound with the type of its other elements
+    - a text value with a zero byte in it raises a \c DBI:PGSQL:BIND-ERROR exception, as PostgreSQL cannot store a
+      zero byte in a text value
+    - a list of lists given with an array type in \c "^pgtype^" is bound as an array of all of its dimensions, with the
+      same rules as other arrays; an array without a value in it is an empty array, and its size is not compared with
+      that of the other arrays of the statement
+    - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,
+      and the character after the escaped one is read as SQL (a quote there starts a string)
+    - an empty \c tsquery value, also in an array or an anonymous record, is returned as an empty string with servers that
+      do not read its binary format, such as PostgreSQL 18.6
+
     @section pgsql313 pgsql Driver Version 3.13
     - added the \c "max_response_size" driver option (default: \c 0, no limit) to cap the size of a query result as
       chunks arrive from PostgreSQL (raising \c DBI:PGSQL:RESPONSE-SIZE-ERROR and cancelling the rest of the query;
@@ -144,7 +164,7 @@
       a silent first host no longer prevents a connection to a healthy later host. Each selected
       endpoint receives its own timeout; authentication failures still stop immediately, and
       cancellation remains effective while connecting. This also applies when reopening a connection
-    - @ref pgsql_bind_array() binds an empty list using the array type that the SQL statement expects
+    - @ref Qore::Pgsql::pgsql_bind_array "pgsql_bind_array()" binds an empty list using the array type that the SQL statement expects
     - empty PostgreSQL arrays are returned as empty lists reliably; reading an empty array
       could previously cause excessive memory use or terminate the process
     - a connection attempt ends as soon as its thread is cancelled or its %Qore \c Program is interrupted
@@ -307,7 +327,7 @@
     - added support for the \c XML, \c JSON, and \c JSONB types
       (<a href="https://github.com/qoretechnologies/qore/issues/4448">issue 4448</a>)
 
-    @section pgsql311 pgsql Driver Version 3.1.1
+    @section pgsql3_1_1 pgsql Driver Version 3.1.1
     - fixed a bug handling server disconnections and automatic reconnections
       (<a href="https://github.com/qoretechnologies/qore/issues/4368">issue 4368</a>)
 

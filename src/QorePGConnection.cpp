@@ -1829,7 +1829,10 @@ void QorePgsqlStatement::reset() {
     unknown_texts.clear();
     unknown_records.clear();
     unknown_record_arrays.clear();
+    resetParams();
+}
 
+void QorePgsqlStatement::resetParams() {
     if (allocated) {
         parambuf_list_t::iterator i = parambuf_list.begin();
         for (int j = 0; j < nParams; ++i, ++j) {
@@ -1917,6 +1920,20 @@ QoreListNode* QorePgsqlStatement::getArray(int type, qore_pg_data_func_t func, c
     return l;
 }
 
+//! reads the sizes of the dimensions of a binary array; returns their number, or -1 if an exception was raised
+static int qpg_get_array_dims(const void* data, int len, int (&dim)[MAXDIM], ExceptionSink* xsink) {
+    const qore_pg_array_header* ah = static_cast<const qore_pg_array_header*>(data);
+    int ndim = len < 12 ? -1 : static_cast<int>(ntohl(ah->ndim));
+    if (ndim < 0 || ndim > MAXDIM || len < 12 + 8 * ndim) {
+        xsink->raiseException("DBI:PGSQL:TYPE-ERROR", "malformed binary array: %d bytes with %d dimensions", len, ndim);
+        return -1;
+    }
+    for (int i = 0; i < ndim; ++i) {
+        dim[i] = static_cast<int>(ntohl(ah->info[i].dim));
+    }
+    return ndim;
+}
+
 // converts from PostgreSQL data types to Qore data
 QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
     void* data = PQgetvalue(res, row, col);
@@ -1949,11 +1966,10 @@ QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
         int ext_elem_oid;
         qore_pg_data_func_t ext_arr_func;
         if (conn->getExtensionArrayDataFunc(type, ext_elem_oid, ext_arr_func)) {
-            qore_pg_array_header* ah = (qore_pg_array_header*)data;
-            int ndim = ntohl(ah->ndim);
-            int dim[ndim];
-            for (int di = 0; di < ndim; ++di) {
-                dim[di] = ntohl(ah->info[di].dim);
+            int dim[MAXDIM];
+            int ndim = qpg_get_array_dims(data, len, dim, xsink);
+            if (ndim < 0) {
+                return QoreValue();
             }
             char* array_data = ((char*)data) + 12 + 8 * ndim;
             return getArray(ext_elem_oid, ext_arr_func, array_data, 0, ndim, dim);
@@ -1985,16 +2001,10 @@ QoreValue QorePgsqlStatement::getValue(int row, int col, ExceptionSink *xsink) {
     }
 
     //printd(5, "QorePgsqlStatement::getValue(row: %d, col: %d) ARRAY type: %d this: %p len: %d\n", row, col, type, this, len);
-    qore_pg_array_header *ah = (qore_pg_array_header *)data;
-    int ndim = ntohl(ah->ndim);
-    //int oid  = ntohl(ah->oid);
-    //printd(5, "array dimensions %d, oid: %d\n", ndim, oid);
-    int dim[ndim];
-    //int lBound[ndim];
-    for (int i = 0; i < ndim; ++i) {
-        dim[i]    = ntohl(ah->info[i].dim);
-        //lBound[i] = ntohl(ah->info[i].lBound);
-        //printd(5, "%d: dim: %d lBound: %d\n", i, dim[i], lBound[i]);
+    int dim[MAXDIM];
+    int ndim = qpg_get_array_dims(data, len, dim, xsink);
+    if (ndim < 0) {
+        return QoreValue();
     }
 
     char* array_data = ((char*)data) + 12 + 8 * ndim;
@@ -2609,6 +2619,35 @@ static const char* get_pg_date_format(Oid base_oid) {
     }
 }
 
+//! raises DBI:PGSQL:BIND-ERROR and returns -1 if a value of \a size bytes is too large to send
+/** libpq keeps the length of a value in an int, also for a text value, whose length it takes itself; the server takes
+    no value larger than QPG_MAX_FIELD_SIZE
+*/
+static int qpg_check_value_size(size_t size, ExceptionSink* xsink) {
+    if (size > QPG_MAX_FIELD_SIZE) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a value of %zu bytes is too large to bind: PostgreSQL takes at "
+            "most %zu bytes for a value", size, QPG_MAX_FIELD_SIZE);
+        return -1;
+    }
+    return 0;
+}
+
+//! raises DBI:PGSQL:BIND-ERROR and returns -1 if a text value of \a size bytes cannot be sent
+/** a value in the text format ends at its first zero byte, and PostgreSQL cannot store a zero byte in a text value
+*/
+static int qpg_check_text_value(const char* str, size_t size, ExceptionSink* xsink) {
+    if (qpg_check_value_size(size, xsink)) {
+        return -1;
+    }
+    const char* zero = static_cast<const char*>(memchr(str, '\0', size));
+    if (zero) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a text value of %zu bytes has a zero byte at offset %zu: "
+            "PostgreSQL cannot store a zero byte in a text value", size, static_cast<size_t>(zero - str));
+        return -1;
+    }
+    return 0;
+}
+
 //! Returns the text of a scalar value bound with an explicit PostgreSQL type, in the connection's encoding
 /** A date/time value is formatted for the type like an element of a typed array (see get_pg_date_format()), as the
     server does not accept the default string conversion of a date/time value; a \c DATE therefore receives the
@@ -2638,8 +2677,148 @@ static char* qpg_typed_scalar_text(QoreValue val, Oid type, const QoreEncoding* 
     if (!tmp) {
         return nullptr;
     }
+    if (qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
+        return nullptr;
+    }
     len = static_cast<int>(tmp->strlen());
     return qpg_copy_string_buffer(*tmp);
+}
+
+namespace {
+//! the context of a text-format array literal
+struct qpg_text_array {
+    bool is_vector_array;
+    const char* date_fmt;
+    const QoreEncoding* enc;
+    int ndim = 0;
+    int dim[MAXDIM];
+    //! what the elements of each dimension are: not seen yet, lists or values (see QorePGBindArray)
+    enum : unsigned char { LK_NONE = 0, LK_LIST, LK_VALUE };
+    unsigned char level_kind[MAXDIM] = {};
+    //! the number of elements that are values
+    size_t values = 0;
+};
+}
+
+//! returns true if \a elem is a dimension of the array rather than a value
+static bool qpg_text_array_is_list(const qpg_text_array& ta, QoreValue elem) {
+    // a list is the value of an element of a vector/halfvec array
+    return elem.getType() == NT_LIST && !ta.is_vector_array;
+}
+
+//! checks that the array is rectangular, with the rules of QorePGBindArray::process_list(), and counts its dimensions
+static int qpg_text_array_shape(qpg_text_array& ta, const QoreListNode* l, int current, ExceptionSink* xsink) {
+    if (current >= MAXDIM) {
+        xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "array exceeds maximum number of dimensions (%d)", MAXDIM);
+        return -1;
+    }
+    if (current == ta.ndim) {
+        ta.dim[current] = static_cast<int>(l->size());
+        ++ta.ndim;
+    }
+    ConstListIterator li(l);
+    while (li.next()) {
+        QoreValue elem = li.getValue().resolveIndirect();
+        bool sub = qpg_text_array_is_list(ta, elem);
+        if (!ta.level_kind[current]) {
+            ta.level_kind[current] = sub ? qpg_text_array::LK_LIST : qpg_text_array::LK_VALUE;
+        } else if ((ta.level_kind[current] == qpg_text_array::LK_LIST) != sub) {
+            xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the same "
+                "size at each level: dimension %d has %s and %s", current + 1, sub ? "a value" : "a list",
+                sub ? "a list" : "a value");
+            return -1;
+        }
+        if (!sub) {
+            ++ta.values;
+            continue;
+        }
+        const QoreListNode* sl = elem.get<const QoreListNode>();
+        if (current + 1 < ta.ndim && static_cast<int>(sl->size()) != ta.dim[current + 1]) {
+            xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the same "
+                "size at each level: dimension %d has lists of %d and %d elements", current + 2, ta.dim[current + 1],
+                static_cast<int>(sl->size()));
+            return -1;
+        }
+        if (qpg_text_array_shape(ta, sl, current + 1, xsink)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+//! appends the characters of \a s with backslash escaping of double quotes and backslashes
+static void qpg_text_array_escape(QoreString& result, const char* s) {
+    while (*s) {
+        if (*s == '"' || *s == '\\') {
+            result.concat('\\');
+        }
+        result.concat(*s);
+        ++s;
+    }
+}
+
+//! appends one element value of a text-format array literal
+static int qpg_text_array_value(const qpg_text_array& ta, QoreString& result, QoreValue elem, ExceptionSink* xsink) {
+    if (elem.isNullOrNothing()) {
+        result.concat("NULL");
+        return 0;
+    }
+    result.concat('"');
+    if (ta.is_vector_array && elem.getType() == NT_LIST) {
+        // vector/halfvec element: format as [v1,v2,...] with escaping
+        std::unique_ptr<QoreString> vec_str(qpg_vector_to_text(elem.get<const QoreListNode>()));
+        qpg_text_array_escape(result, vec_str->c_str());
+    } else if (elem.getType() == NT_DATE) {
+        // use type-appropriate format for date/time values so PostgreSQL can parse them
+        QoreString datestr;
+        elem.get<const DateTimeNode>()->format(datestr, ta.date_fmt);
+        result.concat(datestr.c_str());
+    } else if (elem.getType() == NT_FLOAT) {
+        // use 17 significant digits for exact IEEE 754 double round-tripping
+        QoreString fstr;
+        fstr.sprintf("%.17g", elem.getAsFloat());
+        result.concat(fstr.c_str());
+    } else if (elem.getType() == NT_BINARY) {
+        // convert binary to PostgreSQL hex format: \x followed by hex bytes
+        const BinaryNode* b = elem.get<const BinaryNode>();
+        result.concat("\\\\x");
+        const unsigned char* data = (const unsigned char*)b->getPtr();
+        for (size_t i = 0; i < b->size(); ++i) {
+            result.sprintf("%02x", data[i]);
+        }
+    } else {
+        QoreStringValueHelper str(elem);
+        TempEncodingHelper tmp(*str, ta.enc, xsink);
+        if (!tmp || qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
+            return -1;
+        }
+        qpg_text_array_escape(result, tmp->c_str());
+    }
+    result.concat('"');
+    return 0;
+}
+
+//! appends a list of the array as {e1,e2,...}, its lists as the arrays of the next dimension
+static int qpg_text_array_list(const qpg_text_array& ta, QoreString& result, const QoreListNode* l,
+        ExceptionSink* xsink) {
+    result.concat('{');
+    ConstListIterator li(l);
+    while (li.next()) {
+        if (!li.first()) {
+            result.concat(',');
+        }
+        // an element may be stored as a weak or opaque reference, as in QorePgsqlStatement::add()
+        QoreValue elem = li.getValue().resolveIndirect();
+        if (qpg_text_array_is_list(ta, elem)) {
+            if (qpg_text_array_list(ta, result, elem.get<const QoreListNode>(), xsink)) {
+                return -1;
+            }
+        } else if (qpg_text_array_value(ta, result, elem, xsink)) {
+            return -1;
+        }
+    }
+    result.concat('}');
+    return 0;
 }
 
 //! Builds a PostgreSQL text-format array literal from a Qore list
@@ -2656,71 +2835,25 @@ static char* qpg_typed_scalar_text(QoreValue val, Oid type, const QoreEncoding* 
 */
 static QoreString* build_text_array_literal(const QoreListNode* l, Oid base_oid, const QoreEncoding* enc,
         QorePGConnection* conn, ExceptionSink* xsink) {
+    qpg_text_array ta;
     // check if this is a vector/halfvec array (elements are lists of floats)
-    bool is_vector_array = conn
-        && (base_oid == conn->getVectorOid() || base_oid == conn->getHalfvecOid());
+    ta.is_vector_array = conn && (base_oid == conn->getVectorOid() || base_oid == conn->getHalfvecOid());
+    ta.date_fmt = get_pg_date_format(base_oid);
+    ta.enc = enc;
 
-    std::unique_ptr<QoreString> result(new QoreString("{"));
-    const char* date_fmt = get_pg_date_format(base_oid);
-
-    ConstListIterator li(l);
-    while (li.next()) {
-        if (!li.first()) {
-            result->concat(',');
-        }
-        QoreValue elem = li.getValue();
-        if (elem.isNullOrNothing()) {
-            result->concat("NULL");
-        } else {
-            result->concat('"');
-            if (is_vector_array && elem.getType() == NT_LIST) {
-                // vector/halfvec element: format as [v1,v2,...] with escaping
-                std::unique_ptr<QoreString> vec_str(qpg_vector_to_text(elem.get<const QoreListNode>()));
-                const char* s = vec_str->c_str();
-                while (*s) {
-                    if (*s == '"' || *s == '\\') {
-                        result->concat('\\');
-                    }
-                    result->concat(*s);
-                    ++s;
-                }
-            } else if (elem.getType() == NT_DATE) {
-                // use type-appropriate format for date/time values so PostgreSQL can parse them
-                QoreString datestr;
-                elem.get<const DateTimeNode>()->format(datestr, date_fmt);
-                result->concat(datestr.c_str());
-            } else if (elem.getType() == NT_FLOAT) {
-                // use 17 significant digits for exact IEEE 754 double round-tripping
-                QoreString fstr;
-                fstr.sprintf("%.17g", elem.getAsFloat());
-                result->concat(fstr.c_str());
-            } else if (elem.getType() == NT_BINARY) {
-                // convert binary to PostgreSQL hex format: \x followed by hex bytes
-                const BinaryNode* b = elem.get<const BinaryNode>();
-                result->concat("\\\\x");
-                const unsigned char* data = (const unsigned char*)b->getPtr();
-                for (size_t i = 0; i < b->size(); ++i) {
-                    result->sprintf("%02x", data[i]);
-                }
-            } else {
-                QoreStringValueHelper str(elem);
-                TempEncodingHelper tmp(*str, enc, xsink);
-                if (!tmp) {
-                    return nullptr;
-                }
-                const char* s = tmp->c_str();
-                while (*s) {
-                    if (*s == '"' || *s == '\\') {
-                        result->concat('\\');
-                    }
-                    result->concat(*s);
-                    ++s;
-                }
-            }
-            result->concat('"');
-        }
+    // a list of lists is an array of all of its dimensions, which must be rectangular, as in the binary form
+    if (qpg_text_array_shape(ta, l, 0, xsink)) {
+        return nullptr;
     }
-    result->concat('}');
+    std::unique_ptr<QoreString> result(new QoreString);
+    // an array without a value (every list of a dimension is empty) is an empty array
+    if (!ta.values) {
+        result->concat("{}");
+        return result.release();
+    }
+    if (qpg_text_array_list(ta, *result, l, xsink)) {
+        return nullptr;
+    }
     return result.release();
 }
 
@@ -2813,8 +2946,11 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
         TempEncodingHelper tmp(*str, enc, xsink);
         if (!tmp)
             return -1;
+        if (qpg_check_text_value(tmp->c_str(), tmp->strlen(), xsink)) {
+            return -1;
+        }
 
-        paramLengths[nParams] = tmp->strlen();
+        paramLengths[nParams] = static_cast<int>(tmp->strlen());
         pb->str = qpg_copy_string_buffer(*tmp);
         paramValues[nParams] = pb->str;
         paramFormats[nParams] = 0;
@@ -2881,9 +3017,12 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
 
     if (ntype == NT_BINARY) {
         const BinaryNode* b = v.get<const BinaryNode>();
+        if (qpg_check_value_size(b->size(), xsink)) {
+            return -1;
+        }
         paramTypes[nParams] = BYTEAOID;
         paramValues[nParams] = (char*)b->getPtr();
-        paramLengths[nParams] = b->size();
+        paramLengths[nParams] = static_cast<int>(b->size());
 
         ++nParams;
         return 0;
@@ -2905,18 +3044,29 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
             }
             return 0;
         }
-        // validate array size consistency
-        int lsize = (int)l->size();
-        if (array_size == -1) {
-            array_size = lsize;
-        } else if (array_size != lsize) {
-            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
-                "expected %d elements, but got %d", array_size, lsize);
-            return -1;
-        }
         std::unique_ptr<QorePGBindArray> ba(new QorePGBindArray(conn));
         if (ba->create_data(l, 0, enc, xsink)) {
             return -1;
+        }
+        // validate array size consistency; a list whose lists are all empty is bound as NULL and counts as an empty
+        // list does
+        int lsize = ba->isEmpty() ? 0 : (int)l->size();
+        if (array_size == -1) {
+            array_size = lsize;
+        } else if (array_size != lsize) {
+            if (!lsize) {
+                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                    "expected %d elements, but got an empty list", array_size);
+            } else {
+                xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR", "array bind size mismatch: "
+                    "expected %d elements, but got %d", array_size, lsize);
+            }
+            return -1;
+        }
+        if (ba->isEmpty()) {
+            // every list of a dimension is empty: bound as NULL, as an empty list is
+            ++nParams;
+            return 0;
         }
         paramArray[nParams] = 1;
         paramTypes[nParams] = ba->getArrayOid();
@@ -2953,6 +3103,15 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                     std::unique_ptr<QorePGBindArray> ba(new QorePGBindArray(conn));
                     if (ba->create_data(l, 0, enc, xsink))
                         return -1;
+                    if (ba->isEmpty()) {
+                        // every list of a dimension is empty: an empty array, as for an empty list
+                        static char empty_inner_array[] = "{}";
+                        paramTypes[nParams] = 0;
+                        paramValues[nParams] = empty_inner_array;
+                        paramLengths[nParams] = sizeof(empty_inner_array) - 1;
+                        paramFormats[nParams] = 0;
+                        break;
+                    }
 
                     paramArray[nParams] = 1;
                     paramTypes[nParams] = ba->getArrayOid();
@@ -3026,32 +3185,34 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                         return -1;
                     }
 
-                    // validate array size consistency
+                    // build text array literal: {val1,val2,...}
                     const QoreListNode* l = val.get<const QoreListNode>();
-                    int lsize = (int)l->size();
-                    if (array_size == -1) {
-                        array_size = lsize;
-                    } else if (array_size != lsize) {
-                        xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR",
-                            "array bind size mismatch: expected %d elements, but got %d",
-                            array_size, lsize);
+                    std::unique_ptr<QoreString> array_str(build_text_array_literal(l, base_oid, enc,
+                        conn, xsink));
+                    if (*xsink || qpg_check_text_value(array_str->c_str(), array_str->strlen(), xsink)) {
                         ++nParams;
                         return -1;
                     }
 
-                    // build text array literal: {val1,val2,...}
-                    QoreString* array_str = build_text_array_literal(l, base_oid, enc,
-                        conn, xsink);
-                    if (*xsink) {
-                        ++nParams;
-                        return -1;
+                    // validate array size consistency; an array without a value ("{}") has no size to compare, as with
+                    // pgsql_bind_array()
+                    if (strcmp(array_str->c_str(), "{}")) {
+                        int lsize = (int)l->size();
+                        if (array_size == -1) {
+                            array_size = lsize;
+                        } else if (array_size != lsize) {
+                            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR",
+                                "array bind size mismatch: expected %d elements, but got %d",
+                                array_size, lsize);
+                            ++nParams;
+                            return -1;
+                        }
                     }
 
                     paramArray[nParams] = 1;
                     paramTypes[nParams] = array_oid;
-                    paramLengths[nParams] = array_str->strlen();
+                    paramLengths[nParams] = static_cast<int>(array_str->strlen());
                     pb->str = array_str->giveBuffer();
-                    delete array_str;
                     paramValues[nParams] = pb->str;
                 }
                 paramFormats[nParams] = 0;  // text format
@@ -3067,10 +3228,14 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                             || base_oid == conn->getHalfvecOid())) {
                     // vector/halfvec type: convert list to "[1.5,2.3,...]" text format
                     paramTypes[nParams] = base_oid;
-                    QoreString* vec_str = qpg_vector_to_text(val.get<const QoreListNode>());
-                    paramLengths[nParams] = vec_str->strlen();
+                    std::unique_ptr<QoreString> vec_str(qpg_vector_to_text(val.get<const QoreListNode>()));
+                    if (qpg_check_text_value(vec_str->c_str(), vec_str->strlen(), xsink)) {
+                        paramValues[nParams] = 0;
+                        ++nParams;
+                        return -1;
+                    }
+                    paramLengths[nParams] = static_cast<int>(vec_str->strlen());
                     pb->str = vec_str->giveBuffer();
-                    delete vec_str;
                     paramValues[nParams] = pb->str;
                 } else if (base_oid == CASHOID && qpg_is_money_number(val)) {
                     return addMoney(val, pb, xsink);
@@ -3135,7 +3300,7 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
     return -1;
 }
 
-QorePGBindArray::QorePGBindArray(QorePGConnection* r_conn) : ndim(0), size(0), allocated(0), elements(0),
+QorePGBindArray::QorePGBindArray(QorePGConnection* r_conn) : ndim(0), size(0), allocated(0),
         ptr(NULL), hdr(NULL), type(-1), oid(0), arrayoid(0), format(1), conn(r_conn) {
 }
 
@@ -3153,7 +3318,8 @@ int QorePGBindArray::getArrayOid() const {
 }
 
 int QorePGBindArray::getSize() const {
-    return size;
+    // check_size() keeps the size within QPG_MAX_FIELD_SIZE
+    return static_cast<int>(size);
 }
 
 qore_pg_array_header *QorePGBindArray::getHeader() {
@@ -3282,30 +3448,57 @@ int QorePGBindArray::new_dimension(const QoreListNode* l, int current, Exception
         return -1;
     }
     ndim++;
-    int len = l->size();
-    if (!elements)
-        elements = len;
-    else
-        elements *= len;
-    dim[current] = len;
+    dim[current] = static_cast<int>(l->size());
     return 0;
 }
 
 int QorePGBindArray::create_data(const QoreListNode* l, int current, const QoreEncoding* enc, ExceptionSink *xsink) {
     if (new_dimension(l, current, xsink))
         return -1;
-    return process_list(l, current, enc, xsink);
+    if (process_list(l, current, enc, xsink))
+        return -1;
+    if (!oid) {
+        // all-NULL array: default to TEXT type so the array can still be bound
+        oid = TEXTOID;
+        arrayoid = QPGT_TEXTARRAYOID;
+    }
+    // the header is written with the first element, before the type is known when the array starts with NULL
+    // elements: the type of the array is written now that all of its elements are known
+    if (hdr) {
+        hdr->oid = htonl(oid);
+    }
+    return 0;
 }
 
-void QorePGBindArray::check_size(int len) {
-    int space = (len == -1 ? 4 : len + 4);
-    if (allocated < (size + space)) {
-        int offset = 12 + 8 * ndim;
-        bool init = !allocated;
-        if (init)
-            size = offset;
-        allocated = size + space + (allocated / 3);
-        hdr = (qore_pg_array_header *)realloc(hdr, allocated);
+int QorePGBindArray::check_size(int64 len, ExceptionSink* xsink) {
+    assert(len >= -1);
+    bool init = !allocated;
+    // the header comes before the first element
+    size_t used = init ? (12 + 8 * ndim) : size;
+    // an element is its length (4 bytes) and its bytes; the sizes are compared before they are added, so that no
+    // sum exceeds the limit
+    if (len > static_cast<int64>(QPG_MAX_FIELD_SIZE) || used + 4 > QPG_MAX_FIELD_SIZE
+        || (len > 0 && static_cast<size_t>(len) > QPG_MAX_FIELD_SIZE - used - 4)) {
+        xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "the array is too large to bind: its binary form takes more "
+            "than %zu bytes, the most that PostgreSQL takes for a value", QPG_MAX_FIELD_SIZE);
+        return -1;
+    }
+    size_t space = (len == -1 ? 4 : static_cast<size_t>(len) + 4);
+    if (allocated < (used + space)) {
+        size = used;
+        // grow by a third more than needed, within the limit
+        size_t grow = size + space + (allocated / 3);
+        if (grow > QPG_MAX_FIELD_SIZE) {
+            grow = QPG_MAX_FIELD_SIZE;
+        }
+        qore_pg_array_header* nhdr = static_cast<qore_pg_array_header*>(realloc(hdr, grow));
+        if (!nhdr) {
+            // the old block stays in hdr and is freed by the destructor
+            xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "cannot allocate %zu bytes to bind an array", grow);
+            return -1;
+        }
+        hdr = nhdr;
+        allocated = grow;
         // setup header
         //printd(5, "check_size(len: %d) ndim: %d, allocated: %d, offset: %d hdr: %p\n", len, ndim, allocated, 12 + 8 * ndim, hdr);
         if (init) {
@@ -3323,20 +3516,25 @@ void QorePGBindArray::check_size(int len) {
     }
     //printd(5, "check_size(len: %d) space: %d ndim: %d, allocated: %d, size: %d (%d) offset: %d hdr: %p ptr: %p\n", len, space, ndim, allocated, size, ptr-(char*)hdr, 12 + 8 * ndim, hdr, ptr);
     int* length = (int*)ptr;
-    *length = htonl(len);
+    *length = htonl(static_cast<int>(len));
     ptr += 4;
     size += space;
+    return 0;
 }
 
 int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* xsink) {
     // bind a NULL for NOTHING or NULL
     if (n.isNullOrNothing()) {
-        check_size(-1);
+        if (check_size(-1, xsink)) {
+            return -1;
+        }
         return 0;
     }
 
     if (type == NT_INT) {
-        check_size(8);
+        if (check_size(8, xsink)) {
+            return -1;
+        }
         int64* i8 = (int64*)ptr;
         *i8 = i8MSB(n.getAsBigInt());
         ptr += 8;
@@ -3344,7 +3542,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
     }
 
     if (type == NT_FLOAT) {
-        check_size(8);
+        if (check_size(8, xsink)) {
+            return -1;
+        }
         double *f8 = (double *)ptr;
         *f8 = f8MSB(n.getAsFloat());
         ptr += 8;
@@ -3352,7 +3552,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
     }
 
     if (type == NT_BOOLEAN) {
-        check_size(sizeof(bool));
+        if (check_size(sizeof(bool), xsink)) {
+            return -1;
+        }
         bool *b = (bool *)ptr;
         *b = n.getAsBool();
         ptr += sizeof(bool);
@@ -3362,7 +3564,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
     if (type == NT_NUMBER) {
         qore_pg_numeric_out num(n.get<const QoreNumberNode>());
         int len = num.getSize();
-        check_size(len);
+        if (check_size(len, xsink)) {
+            return -1;
+        }
         memcpy(ptr, num.getData(), len);
         ptr += len;
         return 0;
@@ -3373,9 +3577,17 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
         TempEncodingHelper tmp(*str, enc, xsink);
         if (!tmp)
             return -1;
+        // the length is checked with the size of the array in check_size()
+        if (memchr(tmp->c_str(), '\0', tmp->strlen())) {
+            xsink->raiseException("DBI:PGSQL:BIND-ERROR", "a text value of %zu bytes in an array has a zero byte: "
+                "PostgreSQL cannot store a zero byte in a text value", tmp->strlen());
+            return -1;
+        }
 
-        int len = tmp->strlen();
-        check_size(len);
+        size_t len = tmp->strlen();
+        if (check_size(len, xsink)) {
+            return -1;
+        }
         memcpy(ptr, tmp->c_str(), len);
         ptr += len;
         return 0;
@@ -3385,7 +3597,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
         const DateTimeNode* d = n.get<const DateTimeNode>();
         if (d->isRelative()) {
             int d_size = conn->has_interval_day() ? 16 : 12;
-            check_size(d_size);
+            if (check_size(d_size, xsink)) {
+                return -1;
+            }
             qore_pg_interval *i = (qore_pg_interval *)ptr;
 
             if (conn->has_interval_day()) {
@@ -3405,7 +3619,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
 
             ptr += d_size;
         } else {
-            check_size(8);
+            if (check_size(8, xsink)) {
+                return -1;
+            }
 
             if (conn->has_integer_datetimes()) {
                 int64 *i = (int64 *)ptr;
@@ -3424,7 +3640,9 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
     if (type == NT_BINARY) {
         const BinaryNode* b = n.get<const BinaryNode>();
         size_t len = b->size();
-        check_size(len);
+        if (check_size(len, xsink)) {
+            return -1;
+        }
         memcpy(ptr, b->getPtr(), len);
         ptr += len;
         return 0;
@@ -3433,14 +3651,18 @@ int QorePGBindArray::bind(QoreValue n, const QoreEncoding* enc, ExceptionSink* x
     if (type == NT_HASH) {
         const QoreHashNode* h = n.get<const QoreHashNode>();
         QoreValue t = h->getKeyValue("^value^");
-        if (t.isNullOrNothing())
-            check_size(-1);
-        else {
+        if (t.isNullOrNothing()) {
+            if (check_size(-1, xsink)) {
+                return -1;
+            }
+        } else {
             QoreStringValueHelper tmp(t, enc, xsink);
             if (*xsink)
                 return -1;
-            int len = tmp->strlen();
-            check_size(len);
+            size_t len = tmp->strlen();
+            if (check_size(len, xsink)) {
+                return -1;
+            }
             memcpy(ptr, tmp->c_str(), len);
             ptr += len;
         }
@@ -3457,12 +3679,29 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
         // reference, and the iterator yields what the list holds
         QoreValue n = li.getValue().resolveIndirect();
         ntype = n.getType();
-        if (type == NT_LIST) {
-            const QoreListNode* l = n.get<const QoreListNode>();
-            if (li.first())
-                if (new_dimension(l, current + 1, xsink))
-                    return -1;
-            if (process_list(l, current + 1, enc, xsink))
+        // a PostgreSQL array is rectangular: every element of a dimension is a list of the size of the next
+        // dimension, or none is
+        bool sub = ntype == NT_LIST;
+        if (!level_kind[current]) {
+            level_kind[current] = sub ? LK_LIST : LK_VALUE;
+            if (sub && new_dimension(n.get<const QoreListNode>(), current + 1, xsink)) {
+                return -1;
+            }
+        } else if ((level_kind[current] == LK_LIST) != sub) {
+            xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the same "
+                "size at each level: dimension %d has %s and %s", current + 1, sub ? "a value" : "a list",
+                sub ? "a list" : "a value");
+            return -1;
+        }
+        if (sub) {
+            const QoreListNode* sl = n.get<const QoreListNode>();
+            if (static_cast<int>(sl->size()) != dim[current + 1]) {
+                xsink->raiseException("DBI:PGSQL:ARRAY-ERROR", "a multi-dimensional array must have lists of the "
+                    "same size at each level: dimension %d has lists of %d and %d elements", current + 2,
+                    dim[current + 1], static_cast<int>(sl->size()));
+                return -1;
+            }
+            if (process_list(sl, current + 1, enc, xsink))
                 return -1;
         } else {
             if (check_type(n, xsink))
@@ -3474,15 +3713,6 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
                 return -1;
         }
     }
-    if (!oid) {
-        // all-NULL array: default to TEXT type so the array can still be bound
-        oid = TEXTOID;
-        arrayoid = QPGT_TEXTARRAYOID;
-        // update the header OID since it was written as 0 during initial allocation
-        if (hdr) {
-            hdr->oid = htonl(oid);
-        }
-    }
     return 0;
 }
 
@@ -3490,11 +3720,22 @@ int QorePGBindArray::process_list(const QoreListNode* l, int current, const Qore
 #define QPDC_BLOCK 2
 
 int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, ExceptionSink* xsink) {
+    return parseIntern(str, args, false, nullptr, xsink);
+}
+
+int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, const QoreListNode* pvalues,
+        ExceptionSink* xsink) {
+    return parseIntern(str, args, true, pvalues, xsink);
+}
+
+int QorePgsqlStatement::parseIntern(QoreString* str, const QoreListNode* args, bool use_pvalues,
+        const QoreListNode* pvalues, ExceptionSink* xsink) {
     char quote = 0;
     const char* p = str->c_str();
     QoreString tmp;
     int index = 0;
     int comment = 0;
+    text_markers = 0;
 
     while (*p) {
         if (!quote) {
@@ -3535,6 +3776,7 @@ int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, Excepti
                 p++;
                 QoreValue v = args ? args->retrieveEntry(index++) : QoreValue();
                 if ((*p) == 'd') {
+                    ++text_markers;
                     DBI_concat_numeric(&tmp, v);
                     str->replace(offset, 2, tmp.c_str());
                     p = str->c_str() + offset + tmp.strlen();
@@ -3542,6 +3784,7 @@ int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, Excepti
                     continue;
                 }
                 if ((*p) == 's') {
+                    ++text_markers;
                     if (DBI_concat_string(&tmp, v, xsink))
                         return -1;
                     str->replace(offset, 2, tmp.c_str());
@@ -3565,15 +3808,20 @@ int QorePgsqlStatement::parse(QoreString* str, const QoreListNode* args, Excepti
                 str->replace(offset, 2, tmp.c_str());
                 p = str->c_str() + offset + tmp.strlen();
                 tmp.clear();
+                if (use_pvalues) {
+                    v = pvalues ? pvalues->retrieveEntry(nParams) : QoreValue();
+                }
                 if (add(v, xsink))
                     return -1;
                 continue;
             }
 
-            // allow escaping of '%' characters
+            // allow escaping of '%' and ':' characters: the backslash is removed and the character after it is taken
+            // as it is; the offset is in bytes, as is the removal
             if ((*p) == '\\' && (*(p+1) == ':' || *(p+1) == '%')) {
-                str->splice(p - str->c_str(), 1, xsink);
-                p += 2;
+                size_t offset = p - str->c_str();
+                str->replace(offset, 1, "");
+                p = str->c_str() + offset + 1;
                 continue;
             }
         }
@@ -3738,6 +3986,12 @@ static int qpg_append_str_checked(std::string& out, const char* data, size_t len
     }
     out.append(data, len);
     return 0;
+}
+
+//! returns true for the binary form of a tsquery without nodes: a node count of 0
+static bool qpg_is_empty_tsquery(Oid oid, const char* data, int len) {
+    static const char no_nodes[4] = {0, 0, 0, 0};
+    return oid == TSQUERYOID && len == static_cast<int>(sizeof(no_nodes)) && !memcmp(data, no_nodes, sizeof(no_nodes));
 }
 
 static int qpg_append_record_field(const std::string& val, std::string& out, size_t max_len, ExceptionSink* xsink) {
@@ -4364,6 +4618,13 @@ int QorePgsqlStatement::checkResultUnknownTypes(ExceptionSink* xsink) {
             sql.push_back('$');
             sql.append(std::to_string(k + 1));
             const BinItem& item = batch_items[start + k];
+            if (qpg_is_empty_tsquery(item.oid, item.data, item.len)) {
+                // the server does not read this value back in binary format (PostgreSQL 18.6); its text is empty
+                ptypes[k] = TEXTOID;
+                pvals[k] = "";
+                plens[k] = 0;
+                continue;
+            }
             ptypes[k] = item.oid;
             pvals[k] = item.data;
             plens[k] = item.len;
@@ -7695,20 +7956,41 @@ int QorePgsqlPreparedStatement::prepare(const QoreString& n_sql, const QoreListN
     }
 
     do_parse = n_parse;
-    parsed = false;
 
     return 0;
 }
 
 int QorePgsqlPreparedStatement::bind(const QoreListNode &l, ExceptionSink *xsink) {
-    if (targs) {
-        targs->deref(xsink);
-        targs = 0;
+    if (bargs) {
+        bargs->deref(xsink);
+        bargs = nullptr;
         if (*xsink)
             return -1;
     }
 
-    targs = l.listRefSelf();
+    bargs = l.listRefSelf();
+    return 0;
+}
+
+int QorePgsqlPreparedStatement::bindValues(QorePgsqlPreparedStatement& target, QoreString& text,
+        ExceptionSink* xsink) const {
+    // the arguments of prepare() give the values of the %d and %s markers, which are written into the text, and those
+    // of the placeholders unless bind() gave them
+    if (!bargs) {
+        return target.parse(&text, targs, xsink);
+    }
+    if (target.parse(&text, targs, bargs, xsink)) {
+        return -1;
+    }
+    // bind() gives the values of the placeholders only, and a value more is not sent to the server; in a text with %d
+    // or %s markers a value more is refused, as a program that gave the values of these markers with bind() would
+    // otherwise lose them without a word (their values are given with prepare())
+    if (target.text_markers && bargs->size() > static_cast<size_t>(target.nParams)) {
+        xsink->raiseException("DBI:PGSQL:BIND-ERROR", "%d value%s bound for %d placeholder%s; the values of %%d and "
+            "%%s markers are given with prepare()", static_cast<int>(bargs->size()),
+            bargs->size() == 1 ? " was" : "s were", target.nParams, target.nParams == 1 ? "" : "s");
+        return -1;
+    }
     return 0;
 }
 
@@ -7719,7 +8001,7 @@ int QorePgsqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
     // open, so keep both the SQL and the parameter buffers local to this attempt.
     QoreString text(*sql);
     QorePgsqlPreparedStatement attempt(conn->getDs());
-    if (do_parse && attempt.parse(&text, targs, xsink)) {
+    if (do_parse && bindValues(attempt, text, xsink)) {
         return -1;
     }
     using Request = QorePGConnection::Request;
@@ -7748,32 +8030,29 @@ int QorePgsqlPreparedStatement::exec(ExceptionSink* xsink) {
     stream_total_rows = 0;
     crow = -1;
 
-    if (res)
-        QorePgsqlStatement::reset();
+    // the result and the parameters of the last execution
+    QorePgsqlStatement::reset();
 
+    // each execution parses a copy of the SQL text and binds all of its placeholders, so that a failed parse or bind
+    // leaves neither a half-parsed text nor parameters of its own for the next execution
+    QoreString text;
     if (do_parse) {
-        if (!parsed) {
-            if (parse(sql, targs, xsink)) {
-                conn->markIfPartlyCommitted(xsink);
-                return -1;
-            }
-            parsed = true;
-        } else if (targs) {
-            // rebind new arguments
-            ConstListIterator li(targs);
-            while (li.next()) {
-                if (add(li.getValue(), xsink)) {
-                    conn->markIfPartlyCommitted(xsink);
-                    return -1;
-                }
-            }
+        text = *sql;
+        if (bindValues(*this, text, xsink)) {
+            QorePgsqlStatement::reset();
+            conn->markIfPartlyCommitted(xsink);
+            return -1;
         }
     }
 
-    //printd(5, "QorePgsqlPreparedStatement::exec() this: %p do_parse: %d nParams: %d args: %p (len: %d) sql: %s\n",
-    //    this, do_parse, nParams, targs, targs ? targs->size() : 0, sql->c_str());
+    return execIntern(do_parse ? text.c_str() : sql->c_str(), xsink, QpgTxControl::None,
+        conn->getStreamRows() > 0 ? this : nullptr);
+}
 
-    return execIntern(sql->c_str(), xsink, QpgTxControl::None, conn->getStreamRows() > 0 ? this : nullptr);
+//! returns the description of the exception, or the given text if there is no exception with a description
+static std::string get_exception_desc(ExceptionSink* xsink, const char* fallback_msg) {
+    QoreValue desc = *xsink ? xsink->getExceptionDesc() : QoreValue();
+    return desc.getType() == NT_STRING ? QoreStringValueHelper(desc)->c_str() : fallback_msg;
 }
 
 int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, ExceptionSink* xsink) {
@@ -7788,9 +8067,7 @@ int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, Exceptio
         }
         stream_active = false;
         stream_error = true;
-        const QoreStringNode* desc = (*xsink && xsink->getExceptionDesc().getType() == NT_STRING)
-            ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
-        stream_error_msg = desc ? desc->c_str() : fallback_msg;
+        stream_error_msg = get_exception_desc(xsink, fallback_msg);
         return -1;
     };
     if (*xsink) {
@@ -7937,9 +8214,7 @@ int QorePgsqlPreparedStatement::pullNextStreamChunk(bool append_to_res, Exceptio
             }
             if (conn->get() && PQstatus(conn->get()) == CONNECTION_OK && conn->checkSessionTimeZone(xsink)) {
                 stream_error = true;
-                const QoreStringNode* desc = xsink->getExceptionDesc().getType() == NT_STRING
-                    ? xsink->getExceptionDesc().get<const QoreStringNode>() : nullptr;
-                stream_error_msg = desc ? desc->c_str() : "error checking PostgreSQL session time zone";
+                stream_error_msg = get_exception_desc(xsink, "error checking PostgreSQL session time zone");
                 return -1;
             }
             return 0;
@@ -8314,12 +8589,14 @@ void QorePgsqlPreparedStatement::reset(ExceptionSink* xsink) {
 
     if (do_parse)
         do_parse = false;
-    if (parsed)
-        parsed = false;
 
     if (targs) {
         targs->deref(xsink);
         targs = nullptr;
+    }
+    if (bargs) {
+        bargs->deref(xsink);
+        bargs = nullptr;
     }
 
     if (crow != -1)

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.5...3.31)
 project(qore-pgsql-module)
 
 set (VERSION_MAJOR 3)
-set (VERSION_MINOR 13)
+set (VERSION_MINOR 14)
 set (VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
@@ -25,7 +25,7 @@ else()
     message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++17 support. Please use a different C++ compiler.")
 endif()
 
-find_package(Qore 0.9 REQUIRED)
+find_package(Qore 3.0 REQUIRED)
 qore_find_pthreads()
 
 if (DEFINED ENV{PostgreSQL_INCLUDE_DIR})
