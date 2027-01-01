@@ -172,6 +172,18 @@ class PgsqlArrayBindTest inherits QUnit::Test {
         # lists whose lists are all empty: an empty array
         row = ds.selectRow("select %v::text as t", {"^pgtype^": "int4[]", "^value^": ((), ())});
         assertEq("{}", row.t);
+        # an empty array has no size that is compared with that of other arrays
+        code t = hash<auto> sub (list<auto> v) { return {"^pgtype^": "int4[]", "^value^": v}; };
+        foreach list<auto> l in ((((), ()), ()), ((), ((), ())), (((), ()), (1, 2)), ((1, 2), ((), ())), ((), (1, 2)),
+            ((1, 2), ())) {
+            row = ds.selectRow("select %v::text as a, %v::text as b", t(l[0]), t(l[1]));
+            assertEq({"a": l[0][0].typeCode() == NT_INT ? "{1,2}" : "{}",
+                "b": l[1][0].typeCode() == NT_INT ? "{1,2}" : "{}"}, row, sprintf("%y", l));
+        }
+        assertThrows("DBI:PGSQL:ARRAY-BIND-ERROR", "expected 2 elements, but got 3", \ds.selectRow(),
+            ("select %v as a, %v as b", t((1, 2)), t((1, 2, 3))));
+        assertThrows("DBI:PGSQL:ARRAY-BIND-ERROR", "expected 2 elements, but got 3", \ds.selectRow(),
+            ("select %v as a, %v as b, %v as c", t((1, 2)), t(()), t((1, 2, 3))));
         # arrays that are not rectangular are refused
         assertThrows("DBI:PGSQL:ARRAY-ERROR", "dimension 2 has lists of 2 and 1 elements", \ds.selectRow(),
             ("select %v as v", {"^pgtype^": "int4[]", "^value^": ((1, 2), (3,))}));

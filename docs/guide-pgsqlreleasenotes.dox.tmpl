@@ -17,7 +17,8 @@
     - a text value with a zero byte in it raises a \c DBI:PGSQL:BIND-ERROR exception, as PostgreSQL cannot store a
       zero byte in a text value
     - a list of lists given with an array type in \c "^pgtype^" is bound as an array of all of its dimensions, with the
-      same rules as other arrays
+      same rules as other arrays; an array without a value in it is an empty array, and its size is not compared with
+      that of the other arrays of the statement
     - a backslash before \c % or \c : in the SQL text is removed as one character, also after a multi-byte character,
       and the character after the escaped one is read as SQL (a quote there starts a string)
     - an empty \c tsquery value, also in an array or an anonymous record, is returned as an empty string with servers that

@@ -3178,25 +3178,28 @@ int QorePgsqlStatement::add(QoreValue v_arg, ExceptionSink *xsink) {
                         return -1;
                     }
 
-                    // validate array size consistency
-                    const QoreListNode* l = val.get<const QoreListNode>();
-                    int lsize = (int)l->size();
-                    if (array_size == -1) {
-                        array_size = lsize;
-                    } else if (array_size != lsize) {
-                        xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR",
-                            "array bind size mismatch: expected %d elements, but got %d",
-                            array_size, lsize);
-                        ++nParams;
-                        return -1;
-                    }
-
                     // build text array literal: {val1,val2,...}
+                    const QoreListNode* l = val.get<const QoreListNode>();
                     std::unique_ptr<QoreString> array_str(build_text_array_literal(l, base_oid, enc,
                         conn, xsink));
                     if (*xsink || qpg_check_text_value(array_str->c_str(), array_str->strlen(), xsink)) {
                         ++nParams;
                         return -1;
+                    }
+
+                    // validate array size consistency; an array without a value ("{}") has no size to compare, as with
+                    // pgsql_bind_array()
+                    if (strcmp(array_str->c_str(), "{}")) {
+                        int lsize = (int)l->size();
+                        if (array_size == -1) {
+                            array_size = lsize;
+                        } else if (array_size != lsize) {
+                            xsink->raiseException("DBI:PGSQL:ARRAY-BIND-ERROR",
+                                "array bind size mismatch: expected %d elements, but got %d",
+                                array_size, lsize);
+                            ++nParams;
+                            return -1;
+                        }
                     }
 
                     paramArray[nParams] = 1;
